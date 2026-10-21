@@ -2,8 +2,21 @@
 
 Cheap Yellow Display firmware for passive, human-reviewed Flock Safety / ALPR camera discovery. Pairs with [FlockFree Navigation](https://github.com/yetisoldier/FlockFree-Navigation) for the full mobile integration.
 
-Here is a link to the hardware I'm using. I have no affilation with this this company. It was $9.99 whe I bought them in May 2024. I just checked now and it was $12.25 on "mega sale." https://www.aliexpress.us/item/3256805974330395.html?spm=a2g0o.order_list.order_list_main.25.29f51802BXxYfX&gatewayAdapt=glo2usa
+## Quick Start (Installation)
 
+The fastest way to get started is using a web-based flasher:
+
+1. **Download** the `firmware.bin` from the [latest release](https://github.com/yetisoldier/CYD-Flock-You/releases).
+2. **Connect** your CYD to your computer via USB.
+3. **Flash** using a browser-based tool like **[esptool-js](https://espressif.github.io/esptool-js/)** or **[ESP Flasher](https://esp.huhn.me/)**.
+   - Select the serial port.
+   - Set the upload address/offset to **`0x10000`**.
+   - Upload the `.bin` file and click Flash.
+4. **Verify**: Open a serial monitor at 115200 baud and type `FYHELLO`. You should receive a JSON status response.
+
+For those who prefer building from source, see the **Installation** section below.
+
+Here is a link to the hardware I'm using. I have no affilation with this this company. It was $9.99 whe I bought them in May 2024. I just checked now and it was $12.25 on "mega sale." https://www.aliexpress.us/item/3256805974330395.html?spm=a2g0o.order_list.order_list_main.25.29f51802BXxYfX&gatewayAdapt=glo2usa
 
 ![CYD Hardware](docs/cyd-photo.jpg)
 
