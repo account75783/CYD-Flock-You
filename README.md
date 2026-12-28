@@ -34,6 +34,8 @@ The phone app (FlockFree Navigation) receives the detection, places a review mar
 
 The CYD also continuously scans for Flock-style BLE signatures, with a live status indicator on the scan screen.
 
+Since v1.6.0 it also notices equipment of two other vendors, **Axon** and **Motorola Solutions** (body cameras, in-car video, radios). That is not a camera on a pole, so it is kept apart: its own event, its own log file (`/gear.csv`), a blue banner instead of the red alert. See [Other Vendors' Gear](#other-vendors-gear-axon-motorola-solutions).
+
 ## Repository Pair
 
 | Repository | Role |
@@ -46,6 +48,8 @@ The CYD also continuously scans for Flock-style BLE signatures, with a live stat
 - **ESP32-2432S028R** (Cheap Yellow Display) — ESP32 with ILI9341 240×320 TFT
 - **microSD card** (recommended, for CSV logging)
 - **USB power bank** or stable USB power (the ESP32 is sensitive to power fluctuations)
+
+An experimental headless build for the **Seeed XIAO ESP32-C5** (`pio run -e xiao_esp32c5`) adds 5 GHz Wi-Fi. It has not been compiled for the chip or run on one yet; read [docs/esp32-c5-plan.md](docs/esp32-c5-plan.md) before trying it.
 
 ### Pin Map
 
@@ -274,6 +278,12 @@ When SD is available, detections append to `/flock.csv`:
 millis,mac,oui,method,rssi,channel,frequency_mhz,lat,lon,accuracy_m,gps_age_ms,speed_kmph,course_deg,count
 ```
 
+Gear (Axon, Motorola Solutions) goes to a file of its own, `/gear.csv`, made when the first such device is seen:
+
+```
+millis,vendor,mac,oui,signature,rssi,channel,frequency_mhz,lat,lon,accuracy_m,gps_age_ms,name,count
+```
+
 ## Detection Methods
 
 | Method | Confidence | Description |
@@ -285,13 +295,17 @@ millis,mac,oui,method,rssi,channel,frequency_mhz,lat,lon,accuracy_m,gps_age_ms,s
 | `wifi_oui_addr1` | Low | Receiver-side OUI match (quiet/sleeping infrastructure) |
 | `wifi_hidden_ssid` | Low | Hidden beacon/probe-response from a known OUI |
 | `wifi_oui_addr3` | Low | BSSID OUI match (disabled by default) |
+| `ble_flock_battery` | — | BLE: battery pack (Penguin / FS Ext Battery name, XUNTONG manufacturer data) |
+| `ble_flock_gatt` | — | BLE: advertisement lists the Flock accessory service `e8ccbb38-9532-46a8-9fe5-1814df172e6f` |
+| `ble_flock_raven` | — | BLE: advertisement lists a Raven gunshot-detector service (`0x3100`, `0x3200`, `0x3300`, `0x3400`, `0x3500`) |
 
-Target OUI list: 33 prefixes — see [`datasets/NitekryDPaul_wifi_ouis.md`](datasets/NitekryDPaul_wifi_ouis.md)
+Target OUI list: 33 prefixes — see [`datasets/NitekryDPaul_wifi_ouis.md`](datasets/NitekryDPaul_wifi_ouis.md). Since v1.6.0 it follows upstream flock-you: `14:b5:cd` in, `f8:a2:d6` out. One more prefix, `00:03:7f` (the address of an unprogrammed Atheros radio), counts only when the probe request also carries the IE fingerprint.
 
 ### Channel Scanning
 
 - **Flock channel-priority hop:** {11, 6, 1, 10, 5, 2, 9, 4, 3, 8, 7, 12, 13} — hits the three non-overlapping 2.4 GHz channels (1, 6, 11) first, then fills in the rest
-- 750ms dwell per channel — balanced between the Marauder's proven 1s dwell and cycle completion during a drive-by (full cycle: 9.75s)
+- 250 ms dwell per channel since v1.6.0 (750 ms before): a full round of the 13 channels takes 3.25 s instead of 9.75 s, so anything transmitting steadily on one channel is reached within 3.25 s
+- A channel the radio refuses is reported once on the log and passed over
 - Covers all legal 2.4 GHz channels (1–13; channel 14 is restricted in most regions)
 - RSSI threshold: -100 dBm (catches weak/distant cameras that would be missed at -95)
 - Optimized WiFi init config disables AMPDU, CSI, and NVS for leaner promiscuous mode operation (~48KB RAM freed vs defaults)
@@ -302,8 +316,29 @@ Target OUI list: 33 prefixes — see [`datasets/NitekryDPaul_wifi_ouis.md`](data
 - Scans for 15 s, then pauses for 16 s (`CYD_BLE_FLOCK_SCAN_DURATION_MS` / `CYD_BLE_FLOCK_SCAN_INTERVAL_MS`; the pause is counted from the end of a scan), so BLE is listened to about half the time. During the pause the Wi-Fi sniffer has the radio to itself
 - A beacon in range is reported when it appears and then every 15 s while it is heard
 - Active scan with 99% radio duty cycle (`setInterval(100)`, `setWindow(99)`)
-- Detection signatures: Penguin-NNNNNNNNNN names, FS Ext Battery, 10-digit numeric names (with OUI cross-check), XUNTONG manufacturer ID 0x09C8
+- Detection signatures: Penguin-NNNNNNNNNN names, FS Ext Battery, 10-digit numeric names (with OUI cross-check), XUNTONG manufacturer ID 0x09C8; since v1.6.0 also the Flock accessory service and the Raven services listed under Detection Methods
+- Only what a device puts in its advertisement is looked at. The board never connects to anything
+- Logged but not reported (`BLE weak match, not reported: …`): other service numbers in the Raven block, and Nordic firmware-update mode (`DfuTarg`), which any gadget built on a Nordic chip shows while it is being updated
 - See [docs/marauder-comparison.md](docs/marauder-comparison.md) for the full analysis of what we adopted from the ESP32 Marauder and why
+
+## Other Vendors' Gear (Axon, Motorola Solutions)
+
+Added in v1.6.0. Body cameras, in-car video and radios are carried by people and built into vehicles; they say that this vendor's equipment is nearby, not that there is a camera to map. So they never appear as detections:
+
+| | Flock detection | Gear |
+|---|---|---|
+| JSON event | `"event":"detection"` | `"event":"gear"` with `"vendor":"axon"` or `"motorola"`; no `detection_method` |
+| SD card | `/flock.csv` | `/gear.csv` |
+| Screen | red **FLOCK FOUND**, 10 s | blue **AXON** / **MOTOROLA** · GEAR NEARBY, 4 s; the red alert always wins |
+| Sound | two rising chirps, then the heartbeat | one low beep (at most one every 3 s) |
+| Phone app | review marker | ignored by FlockFree as it is today |
+| `pair_status` | `detections`, `ble_detections` | `gear_axon`, `gear_motorola` |
+
+A device is reported when it appears, every 30 s while it stays in range, and again when it comes back after a minute of silence.
+
+How it is recognised (`signature` in the event): the sender address of a Wi-Fi frame in one of the vendor's registered address blocks (`wifi_oui`), a BLE advertisement with the vendor's Bluetooth company ID (`ble_company_id`) or one of its registered service numbers (`ble_service_uuid`), or a BLE advertisement from a public address in one of the blocks (`ble_oui`).
+
+The identifiers, their sources, and what was left out on purpose (Motorola phones, among others) are in [`datasets/gear_identifiers.md`](datasets/gear_identifiers.md). Axon holds exactly one address block; for Motorola Solutions the list is what the registries say and has not been confirmed in the field.
 
 ## Forks and Credits
 
@@ -313,6 +348,9 @@ Target OUI list: 33 prefixes — see [`datasets/NitekryDPaul_wifi_ouis.md`](data
 - BLE manufacturer ID work: [`wgreenberg/flock-you`](https://github.com/wgreenberg/flock-you)
 - DeFlock project: [deflock.me](https://deflock.me)
 - Wi-Fi OUI research: ØяĐöØцяöЪöяцฐ / @NitekryDPaul
+- Raven service list: GainSec (`datasets/raven_configurations.json`)
+- Firmware-derived Flock signatures (accessory service, `Flock-…` names, radio defaults): upstream `colonelpanichacks/flock-you`, `datasets/firmware_derived_signatures.md`
+- Axon identifiers: the same set as [`colonelpanichacks/axeoff`](https://github.com/colonelpanichacks/axeoff)
 
 ## Disclaimer
 

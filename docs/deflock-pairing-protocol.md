@@ -39,13 +39,13 @@ The CYD replies immediately, and also repeats this every 5 seconds:
 
 Use `device == "CYD-Flock-You"` and `protocol_version == 1` as the pairing check.
 
-Current firmware also includes diagnostic fields in `pair_status` (full line, v1.5.2):
+Current firmware also includes diagnostic fields in `pair_status` (full line, v1.6.0):
 
 ```json
-{"event":"pair_status","device":"CYD-Flock-You","fw":"1.5.2","protocol_version":1,"features":["wifi_promisc","phone_gps","sd_csv","tft_status","ble_uart"],"ble_connected":true,"gps":true,"sd":true,"detections":0,"csv_rows":0,"ble_detections":0,"scan_mode":"FULL_HOP","channel":6,"rx_frames":1000,"rx_mgmt":900,"rx_data":100,"queue_drops":0,"ble_queue_drops":0,"ble_tx_drops":0,"method_counts":{"oui_addr2":0,"oui_addr1":0,"oui_addr3":0,"ssid":0,"wildcard_probe":0,"hidden_ssid":0,"wildcard_probe_ie_sig":0}}
+{"event":"pair_status","device":"CYD-Flock-You","fw":"1.6.0","protocol_version":1,"features":["wifi_promisc","phone_gps","sd_csv","tft_status","ble_uart"],"ble_connected":true,"gps":true,"sd":true,"detections":0,"csv_rows":0,"ble_detections":0,"scan_mode":"FULL_HOP","channel":6,"rx_frames":1000,"rx_mgmt":900,"rx_data":100,"queue_drops":0,"ble_queue_drops":0,"ble_tx_drops":0,"gear_axon":0,"gear_motorola":0,"method_counts":{"oui_addr2":0,"oui_addr1":0,"oui_addr3":0,"ssid":0,"wildcard_probe":0,"hidden_ssid":0,"wildcard_probe_ie_sig":0}}
 ```
 
-Pick fields by name and ignore the ones you do not know; new ones are added from time to time (`fw`, `ble_queue_drops` and `ble_tx_drops` in v1.5.2).
+Pick fields by name and ignore the ones you do not know; new ones are added from time to time (`fw`, `ble_queue_drops` and `ble_tx_drops` in v1.5.2; `gear_axon` and `gear_motorola` in v1.6.0). The same goes for events: a line whose `event` you do not know (`gear` since v1.6.0) is to be skipped, not treated as an error.
 
 Use these during field testing:
 
@@ -54,6 +54,7 @@ Use these during field testing:
 - `queue_drops > 0`: the Wi-Fi callback is producing alerts faster than the loop can drain them.
 - `ble_queue_drops > 0`: the same for matches from the BLE scan.
 - `ble_tx_drops > 0`: messages that did not reach the phone in full because the BLE link stayed congested.
+- `gear_axon`, `gear_motorola`: Axon and Motorola Solutions devices found since boot (see [Gear Output](#gear-output)). They are not part of `detections`.
 
 ## Phone GPS Input
 
@@ -109,11 +110,47 @@ A Flock battery beacon heard over BLE has no channel and no `confidence`:
 {"event":"detection","detection_method":"ble_flock_battery","protocol":"ble","mac_address":"0c:1d:2e:3f:40:51","oui":"0c:1d:2e","device_name":"Penguin-1234567890","rssi":-71,"channel":0,"frequency":2400,"ssid":"","gps":{"latitude":45.171234,"longitude":-93.225678,"accuracy":6.5,"age_ms":250,"source":"phone"}}
 ```
 
+Since v1.6.0 two more BLE signatures are reported the same way, with their own `detection_method`:
+
+| `detection_method` | What was heard |
+|---|---|
+| `ble_flock_battery` | battery pack: `Penguin-` + 10 digits, 10 digits alone (with prefix cross-check), `FS Ext Battery`, or XUNTONG manufacturer data |
+| `ble_flock_gatt` | an advertisement listing the Flock accessory service `e8ccbb38-9532-46a8-9fe5-1814df172e6f` |
+| `ble_flock_raven` | an advertisement listing a Raven gunshot-detector service (`0x3100`, `0x3200`, `0x3300`, `0x3400`, `0x3500`). A Raven is a Flock device but not a licence-plate camera; an app may want to label it differently |
+
+A device that shows more than one signature is reported under the strongest, in the order of the table. Treat `detection_method` as an open list: show a value you do not know as it is.
+
+On a dual-band board (ESP32-C5 build) `protocol` is `wifi_5ghz` for a frame received on a 5 GHz channel, with `channel` and `frequency` to match (36 and 5180, for example). The CYD only ever sends `wifi_2_4ghz` and `ble`.
+
 The `gps` object is absent until the CYD has received a first fix. A device that stays in range is reported again from time to time (Wi-Fi: about every 5 seconds per device while its frames keep coming; BLE: when it appears and then every 15 seconds while it is heard), so the app should combine reports by `mac_address`.
 
 Firmware v1.4.0 to v1.5.1 left out the comma before `"confidence"`, which made every Wi-Fi detection line invalid JSON. v1.5.2 fixes it.
 
 The app should treat these as candidate observations, not submissions.
+
+## Gear Output
+
+Since v1.6.0. Equipment of Axon and Motorola Solutions (body cameras, in-car video, radios) is reported with an event of its own:
+
+```json
+{"event":"gear","vendor":"axon","signature":"ble_company_id","protocol":"ble","mac_address":"d3:11:22:33:44:01","oui":"d3:11:22","device_name":"","rssi":-61,"channel":0,"frequency":2400,"count":1,"gps":{"latitude":45.171234,"longitude":-93.225678,"accuracy":6.5,"age_ms":250,"source":"phone"}}
+```
+
+| Field | Values |
+|---|---|
+| `vendor` | `axon`, `motorola` (Motorola Solutions, including WatchGuard Video) |
+| `signature` | `wifi_oui` (sender address of a Wi-Fi frame in a block registered to the vendor), `ble_company_id` (Bluetooth company ID in the manufacturer data), `ble_service_uuid` (a service number registered to the vendor, listed or as service data), `ble_oui` (BLE public address in such a block) |
+| `protocol` | `wifi_2_4ghz`, `wifi_5ghz`, `ble` |
+| `channel`, `frequency` | Wi-Fi channel and MHz; `0` and `2400` for BLE |
+| `device_name` | the BLE name if the device sent one, otherwise empty |
+| `count` | times this device was heard since it was first found (the radio side passes on at most one sighting per second) |
+| `gps` | as in a detection; absent until a first fix |
+
+There is no `detection_method` and no `ssid`. That is deliberate: this is not a camera candidate, and readers that take every line with `detection_method` for one (the Flask dashboard, anything grepping the stream) pass it by. FlockFree up to 1.9.5 and the `cyd-test-build` branch ignore the event.
+
+A device is reported when it appears, every 30 seconds while it is heard, and again when it returns after 60 seconds of silence. A BLE device that changes its address is a new device. The identifier list and its sources are in [`../datasets/gear_identifiers.md`](../datasets/gear_identifiers.md).
+
+An app that wants to show gear should keep it visibly apart from camera candidates and must not offer it for upload to OpenStreetMap: it is equipment on a person or in a vehicle, not a fixed installation.
 
 ## DeFlock Candidate Flow
 
@@ -145,3 +182,17 @@ Columns:
 ```text
 millis,mac,oui,method,rssi,channel,frequency_mhz,lat,lon,accuracy_m,gps_age_ms,speed_kmph,course_deg,count
 ```
+
+`method` is the Wi-Fi method name without its `wifi_` prefix, or `ble_battery`, `ble_flock_gatt`, `ble_raven`.
+
+Gear is written to a file of its own, created with its header line when the first such device is seen:
+
+```text
+/gear.csv
+```
+
+```text
+millis,vendor,mac,oui,signature,rssi,channel,frequency_mhz,lat,lon,accuracy_m,gps_age_ms,name,count
+```
+
+`name` is the BLE device name with everything but letters, digits, space and `_ . : # -` replaced by `_`, so it can neither break the row nor be read as a formula by a spreadsheet.

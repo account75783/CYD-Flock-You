@@ -4,6 +4,8 @@
 
 This dataset documents Flock Safety and related surveillance-infrastructure WiFi MAC-address OUIs (first three octets) discovered through 2.4 GHz promiscuous-mode analysis. All 30 prefixes below were identified by @NitekryDPaul during his promiscuous-mode research on Flock camera air traffic.
 
+> **Firmware v1.6.0 (2026-12-27):** the list in `main.cpp` follows the 2026-07-16 revision of @NitekryDPaul's own [`my_tested_flock.md`](https://github.com/nitekry/nite-oui-collection): `14:b5:cd` was added there ("new finding"), and `f8:a2:d6` was taken out ("low confidence; hit on Sony Media Player"). The firmware also matches `b4:1e:52` (Flock Safety's own registered block) and `e0:0a:f6`, and counts `00:03:7f` only together with the probe-request fingerprint. The lists below are the original research and still show `f8:a2:d6`.
+
 ## Why promiscuous mode
 
 Flock stations spend most of their duty cycle asleep, waking briefly to upload and then sleeping again. During the sleep windows a passive sniffer will never see them transmit — but it can still see them named as the **destination** (addr1) of probe responses and data frames from nearby APs. Matching on addr1 in addition to addr2 therefore reveals devices that a transmitter-only sniff would miss entirely.

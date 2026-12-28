@@ -81,6 +81,9 @@ The Marauder catalogs all BLE devices generically. We have targeted Flock-specif
 ### 3. Longer Channel Dwell Time
 
 **What:** Increased dwell from 250ms to 750ms per channel.  
+
+> **v1.6.0 (2026-12-27): back to 250 ms.** A round of the 13 channels now takes 3.25 s instead of 9.75 s. Anything that transmits steadily on one channel (a camera's own access point, a camera talking to its access point) is reached within one round, so within 3.25 s instead of 9.75 s; at 30 mph that is 44 m of road instead of 131 m. For a transmitter that speaks only for a moment, the chance of being on its channel at that moment is about one in thirteen at either dwell, so the figures below overstate what the longer dwell bought.
+
 **Marauder uses:** 1000ms (1s).  
 **Why it matters:** Flock cameras are burst-sleep devices that transmit for 50–200ms every few seconds. With 250ms dwell and 11 channels, a camera transmitting 100ms every 3s had only ~3.3% chance of being caught per dwell window. At 750ms dwell with 13 channels (9.75s full cycle), that jumps to ~22%.
 

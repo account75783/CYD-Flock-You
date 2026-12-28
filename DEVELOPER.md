@@ -186,6 +186,26 @@ See [docs/deflock-pairing-protocol.md](docs/deflock-pairing-protocol.md) for the
 | Manufacturer data | XUNTONG manufacturer ID `0x09c8` in advertising data |
 | FS Ext Battery | Battery-level devices with `FS Ext Battery` name pattern |
 | 10-digit battery | 10-digit numeric device names from known OUIs |
+| Flock accessory service (v1.6.0) | Advertisement lists `e8ccbb38-9532-46a8-9fe5-1814df172e6f` → `ble_flock_gatt` |
+| Raven services (v1.6.0) | Advertisement lists `0x3100`, `0x3200`, `0x3300`, `0x3400` or `0x3500` → `ble_flock_raven` |
+
+### Gear (v1.6.0)
+
+Axon and Motorola Solutions equipment is a class of its own, not a detection. In `main.cpp`:
+
+- the identifier tables and the matchers are under `OTHER VENDORS' GEAR`;
+- the Wi-Fi sniffer and the BLE scan callback only recognise a device and put it in the gear queue (`gearEnqueue`), at most once a second per device;
+- `loop()` reports from that queue (`gearDrain` → `gearReport`): log line, `"event":"gear"` JSON, and on the CYD a row in `/gear.csv`, the blue banner and a beep.
+
+To add a vendor: a `GEAR_…` number, its rows in `gearOuis[]`, its Bluetooth numbers in `gearVendorForBleCompany()` / `gearVendorForBleService()`, its name in `gearVendorName()`, a counter in `pair_status`. Use numbers the vendor registered itself and write the source into [`datasets/gear_identifiers.md`](datasets/gear_identifiers.md).
+
+### Build Targets
+
+| Environment | Board | Notes |
+|---|---|---|
+| `cyd` | ESP32-2432S028R | display, SD, BLE phone link, BLE scan; Arduino core 2.0.x |
+| `xiao_esp32s3` | Seeed XIAO ESP32-S3 | headless, Wi-Fi only; Arduino core 2.0.x |
+| `xiao_esp32c5` | Seeed XIAO ESP32-C5 | headless, Wi-Fi on 2.4 and 5 GHz; Arduino core 3.x through the pioarduino platform. Experimental, see [docs/esp32-c5-plan.md](docs/esp32-c5-plan.md) |
 
 ### OUI List
 

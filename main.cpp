@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include "esp_wifi.h"
+#include "esp_idf_version.h"
 #include <ctype.h>
 #include <string.h>
 #include <SPIFFS.h>
@@ -19,6 +20,24 @@
 // CONFIG
 // ============================================================
 
+#define FY_FW_VERSION "1.6.0"
+
+// A radio that also receives 5 GHz (ESP32-C5)? The SDK says so; a build flag
+// can force it either way.
+#ifndef FY_DUAL_BAND
+#if defined(CONFIG_SOC_WIFI_SUPPORT_5G)
+#define FY_DUAL_BAND 1
+#else
+#define FY_DUAL_BAND 0
+#endif
+#endif
+// Country whose channel list the radio accepts on a dual-band board. The
+// board only listens, but the driver refuses channels the country does not
+// have.
+#ifndef FY_WIFI_COUNTRY
+#define FY_WIFI_COUNTRY "US"
+#endif
+
 #if CYD_BUILD
 #define BUZZER_PIN 26
 #define USE_BUZZER 1
@@ -27,7 +46,7 @@
 #define CYD_BOOT_BUTTON_PIN   0
 #define CYD_SD_CS_PIN         5
 #define CYD_LOG_FILE          "/flock.csv"
-#define CYD_FW_VERSION        "1.5.2"
+#define CYD_FW_VERSION        FY_FW_VERSION
 #define CYD_PROTOCOL_VERSION  1
 #define CYD_PAIR_NAME         "CYD-Flock-You"
 #define CYD_GPS_STALE_MS      10000
@@ -107,6 +126,14 @@ static uint16_t cydScreenH = CYD_TFT_H;
 #define CYD_COLOR_TEXT        0xFFFF
 #define CYD_COLOR_MUTED       0x9CD3
 #define CYD_COLOR_LINE        0x067A
+#elif defined(CONFIG_IDF_TARGET_ESP32C5)
+// Seeed XIAO ESP32-C5, headless. Buzzer on header pin D1 (GPIO0). Not D2
+// as on the XIAO ESP32-S3 build: on this board D2 and D3 are GPIO25 and
+// GPIO7, two of the pins the chip reads at reset to decide how to boot.
+#ifndef BUZZER_PIN
+#define BUZZER_PIN 0
+#endif
+#define USE_BUZZER 1
 #else
 #define BUZZER_PIN 3
 #define USE_BUZZER 1
@@ -117,6 +144,19 @@ static uint16_t cydScreenH = CYD_TFT_H;
 #define LED_PIN          4
 #define USE_LED          1
 #define LED_ACTIVE_HIGH  0
+#define LED_FLASH_MS     120
+#elif defined(CONFIG_IDF_TARGET_ESP32C5)
+// User LED of the Seeed XIAO ESP32-C5 is GPIO27. Taken to be active low like
+// the user LEDs of the other XIAO boards; not checked on hardware. If it is
+// lit all the time and goes dark on a detection, build with
+// -DLED_ACTIVE_HIGH=1.
+#ifndef LED_PIN
+#define LED_PIN          27
+#endif
+#define USE_LED          1
+#ifndef LED_ACTIVE_HIGH
+#define LED_ACTIVE_HIGH  0
+#endif
 #define LED_FLASH_MS     120
 #else
 // Onboard user LED on Seeed XIAO ESP32-S3 is GPIO21 and is ACTIVE LOW
@@ -129,6 +169,10 @@ static uint16_t cydScreenH = CYD_TFT_H;
 
 #if CYD_BUILD
 #define MIRROR_SERIAL    0
+#elif defined(CONFIG_IDF_TARGET_ESP32C5)
+#define MIRROR_SERIAL    1
+#define MIRROR_TX_PIN    11     // header pin D6 (TX), as on the XIAO ESP32-S3 build
+#define MIRROR_BAUD      115200
 #else
 #define MIRROR_SERIAL    1
 #define MIRROR_TX_PIN    43
@@ -139,16 +183,26 @@ static uint16_t cydScreenH = CYD_TFT_H;
 #define CHANNEL_MODE_CUSTOM     1
 #define CHANNEL_MODE_SINGLE     2
 
+// 250 ms per channel is twice the 125 ms at which a Flock camera steps
+// through the channels while it probes (upstream flock-you, credit
+// nsm_barri). The CYD used 750 ms up to v1.5.2: a full round of its 13
+// channels then took 9.75 s, now 3.25 s.
 #if CYD_BUILD
 #define CHANNEL_MODE CHANNEL_MODE_FULL_HOP
-#define CHANNEL_DWELL_MS 750
+#define CHANNEL_DWELL_MS 250
 #else
 #define CHANNEL_MODE CHANNEL_MODE_CUSTOM
 #define CHANNEL_DWELL_MS 250
 #endif
 #define SINGLE_CHANNEL 1
 
+#if FY_DUAL_BAND
+// Dual-band boards: the three 2.4 GHz channels first, then the 5 GHz
+// channels that need no radar detection (36-48 and 149-165).
+static const uint8_t customChannels[]  = {11, 6, 1, 36, 40, 44, 48, 149, 153, 157, 161, 165};
+#else
 static const uint8_t customChannels[]  = {11, 6, 1};
+#endif
 static const size_t  customChannelCount = sizeof(customChannels) / sizeof(customChannels[0]);
 
 // Flock channel-priority hop: hits the three non-overlapping 2.4 GHz
@@ -181,6 +235,11 @@ static const size_t  fullHopChannelCount = sizeof(fullHopChannels) / sizeof(full
 #define HB_BEEP_HZ             1500
 #define HB_BEEP_NOTE_MS        70
 #define HB_BEEP_GAP_MS         70
+// One low note when another vendor's gear is found: not the Flock chirp.
+// A car park full of it gives one note, not a salvo.
+#define GEAR_BEEP_HZ           900
+#define GEAR_BEEP_NOTE_MS      60
+#define GEAR_BEEP_MIN_GAP_MS   3000
 
 #define ENABLE_SSID_MATCH 1
 #define CHECK_ADDR1 1   // dst/rx — catches Flock STAs receiving probe responses
@@ -204,10 +263,17 @@ static const size_t SSID_KEYWORD_COUNT = sizeof(target_ssid_keywords) / sizeof(t
 // TARGET OUI LIST  (all lowercase, colons only)
 // ============================================================
 
+// Synced with upstream flock-you (2026-11) and @NitekryDPaul's
+// nite-oui-collection, my_tested_flock.md, revision 2026-07-16. Against
+// v1.5.2 of this fork:
+//   + 14:b5:cd  Liteon, "new finding" there
+//   - f8:a2:d6  Liteon, taken out there: "low confidence; hit on Sony Media
+//               Player"
+// Upstream's 34th prefix, 00:03:7f, is in the gated list below instead.
 static const char* target_ouis[] = {
   "70:c9:4e", "3c:91:80", "d8:f3:bc", "80:30:49", "b8:35:32",
   "14:5a:fc", "74:4c:a1", "08:3a:88", "9c:2f:9d", "c0:35:32",
-  "94:08:53", "e4:aa:ea", "f4:6a:dd", "f8:a2:d6", "24:b2:b9",
+  "94:08:53", "e4:aa:ea", "f4:6a:dd", "14:b5:cd", "24:b2:b9",
   "00:f4:8d", "d0:39:57", "e8:d0:fc", "e0:4f:43", "b8:1e:a4",
   "70:08:94", "58:8e:81", "ec:1b:bd", "3c:71:bf", "58:00:e3",
   "90:35:ea", "5c:93:a2", "64:6e:69", "48:27:ea", "a4:cf:12",
@@ -229,6 +295,18 @@ static const char* target_ouis_laa[] = {
 };
 static const size_t OUI_LAA_COUNT = sizeof(target_ouis_laa) / sizeof(target_ouis_laa[0]);
 static uint8_t oui_laa_bytes[OUI_LAA_COUNT][3];
+
+// Prefixes that prove nothing alone and count only together with Flock's
+// probe-request fingerprint (matchPrimaryFlockProbeIes).
+//   00:03:7f  Atheros Communications: the address a Qualcomm Atheros radio
+//             uses when none was programmed. A Flock camera firmware dump
+//             (2026-09-16, QCA9377 radio) carries such defaults, see
+//             upstream datasets/firmware_derived_signatures.md. Any other
+//             unprogrammed Atheros device has it too.
+static const uint8_t gated_oui_bytes[][3] = {
+  {0x00, 0x03, 0x7f},
+};
+static const size_t OUI_GATED_COUNT = sizeof(gated_oui_bytes) / sizeof(gated_oui_bytes[0]);
 
 static const size_t OUI_COUNT = sizeof(target_ouis) / sizeof(target_ouis[0]);
 
@@ -274,6 +352,9 @@ static portMUX_TYPE    queueMux  = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t wifiRxFrames = 0;
 static volatile uint32_t wifiRxMgmtFrames = 0;
 static volatile uint32_t wifiRxDataFrames = 0;
+#if FY_DUAL_BAND
+static volatile uint32_t wifiRxFrames5g = 0;   // of wifiRxFrames: received on a 5 GHz channel
+#endif
 static volatile uint32_t alertQueueDrops = 0;
 
 static void IRAM_ATTR enqueueAlert(AlertType type, const uint8_t* mac, int8_t rssi,
@@ -281,7 +362,7 @@ static void IRAM_ATTR enqueueAlert(AlertType type, const uint8_t* mac, int8_t rs
   portENTER_CRITICAL_ISR(&queueMux);
   size_t next = (alertHead + 1) % ALERT_QUEUE_SIZE;
   if (next == alertTail) {                         // drop if full — loop() is behind
-    alertQueueDrops++;
+    alertQueueDrops = alertQueueDrops + 1;
     portEXIT_CRITICAL_ISR(&queueMux);
     return;
   }
@@ -304,6 +385,232 @@ static void IRAM_ATTR enqueueAlert(AlertType type, const uint8_t* mac, int8_t rs
   alertHead = next;
   portEXIT_CRITICAL_ISR(&queueMux);
 }
+
+// ============================================================
+// OTHER VENDORS' GEAR  (Axon, Motorola Solutions)
+// ============================================================
+//
+// Not ALPR cameras: body cameras, in-car video, radios and the like. They
+// say that this vendor's equipment is nearby, usually carried by a person or
+// built into a vehicle. So they are kept apart from Flock detections: an
+// event of their own ("gear", never "detection"), a log file of their own, a
+// banner of their own. The phone app and the dashboard treat "detection"
+// events as camera candidates and must not be handed these.
+//
+// Every number below is one the vendor itself registered, checked against
+// the IEEE and Bluetooth SIG registries (2026-12):
+//
+//   Axon Enterprise (formerly TASER International)
+//     MAC prefix   00:25:DF             the only block Axon holds
+//     BLE company  0x034D               TASER International, Inc.
+//     BLE service  0xFE6B 0xFE6C        TASER International, Inc.
+//                  0xFC81               Axon Enterprise, Inc.
+//
+//   Motorola Solutions. Not Motorola Mobility (the Lenovo phone maker,
+//   about 150 blocks) and not the former cable-modem business: those would
+//   match every Moto phone and a good share of home routers.
+//     MAC prefix   00:04:7D 00:18:85 00:1F:92 4C:CC:34   Motorola Solutions Inc.
+//                  10:74:6F 9C:86:2B B8:E2:8C            Motorola Solutions Malaysia
+//                  00:1D:96             WatchGuard Video (body and in-car
+//                                       cameras, a Motorola Solutions company)
+//     BLE company  0x04EC               Motorola Solutions
+//     BLE service  0xFD8E 0xFE04        Motorola Solutions
+//
+// The Axon set is the one the AXEOFF detector (colonelpanichacks) uses. For
+// Motorola there is no field report: the entries say who owns the numbers,
+// not which products send them. "Police OUI" lists passed around elsewhere
+// put blocks of Honeywell, Nisca, Nintendo, Microsoft and Google under
+// these two names; none of those is here.
+
+#define GEAR_NONE          0
+#define GEAR_AXON          1
+#define GEAR_MOTOROLA      2
+#define GEAR_VENDOR_COUNT  3
+
+// How a piece of gear was recognised.
+#define GEAR_SIG_WIFI_OUI     0   // Wi-Fi frame sent from one of the vendor's MAC blocks
+#define GEAR_SIG_BLE_OUI      1   // BLE advertisement from a public address in such a block
+#define GEAR_SIG_BLE_COMPANY  2   // BLE manufacturer data carrying the vendor's company number
+#define GEAR_SIG_BLE_SERVICE  3   // BLE advertisement naming one of the vendor's services
+
+typedef struct {
+  uint8_t oui[3];
+  uint8_t vendor;
+} GearOui;
+
+static const GearOui gearOuis[] = {
+  {{0x00, 0x25, 0xDF}, GEAR_AXON},       // Axon Enterprise, Inc.
+  {{0x00, 0x04, 0x7D}, GEAR_MOTOROLA},   // Motorola Solutions Inc.
+  {{0x00, 0x18, 0x85}, GEAR_MOTOROLA},   // Motorola Solutions Inc.
+  {{0x00, 0x1F, 0x92}, GEAR_MOTOROLA},   // Motorola Solutions Inc.
+  {{0x4C, 0xCC, 0x34}, GEAR_MOTOROLA},   // Motorola Solutions Inc.
+  {{0x10, 0x74, 0x6F}, GEAR_MOTOROLA},   // Motorola Solutions Malaysia Sdn. Bhd.
+  {{0x9C, 0x86, 0x2B}, GEAR_MOTOROLA},   // Motorola Solutions Malaysia Sdn. Bhd.
+  {{0xB8, 0xE2, 0x8C}, GEAR_MOTOROLA},   // Motorola Solutions Malaysia Sdn. Bhd.
+  {{0x00, 0x1D, 0x96}, GEAR_MOTOROLA},   // WatchGuard Video
+};
+static const size_t GEAR_OUI_COUNT = sizeof(gearOuis) / sizeof(gearOuis[0]);
+
+static uint8_t gearVendorForMac(const uint8_t* mac) {
+  for (size_t i = 0; i < GEAR_OUI_COUNT; i++) {
+    if (mac[0] == gearOuis[i].oui[0] &&
+        mac[1] == gearOuis[i].oui[1] &&
+        mac[2] == gearOuis[i].oui[2]) return gearOuis[i].vendor;
+  }
+  return GEAR_NONE;
+}
+
+#if CYD_BUILD   // only the CYD scans Bluetooth
+static uint8_t gearVendorForBleCompany(uint16_t company) {
+  if (company == 0x034D) return GEAR_AXON;
+  if (company == 0x04EC) return GEAR_MOTOROLA;
+  return GEAR_NONE;
+}
+
+static uint8_t gearVendorForBleService(uint16_t uuid16) {
+  if (uuid16 == 0xFE6B || uuid16 == 0xFE6C || uuid16 == 0xFC81) return GEAR_AXON;
+  if (uuid16 == 0xFD8E || uuid16 == 0xFE04) return GEAR_MOTOROLA;
+  return GEAR_NONE;
+}
+#endif
+
+static const char* gearVendorName(uint8_t vendor) {
+  switch (vendor) {
+    case GEAR_AXON:     return "axon";
+    case GEAR_MOTOROLA: return "motorola";
+    default:            return "unknown";
+  }
+}
+
+static const char* gearSigName(uint8_t sig) {
+  switch (sig) {
+    case GEAR_SIG_WIFI_OUI:    return "wifi_oui";
+    case GEAR_SIG_BLE_OUI:     return "ble_oui";
+    case GEAR_SIG_BLE_COMPANY: return "ble_company_id";
+    case GEAR_SIG_BLE_SERVICE: return "ble_service_uuid";
+    default:                   return "unknown";
+  }
+}
+
+// Hits travel from the radio tasks to loop() in a queue of their own, so
+// that a talkative access point from one of these blocks can never push a
+// Flock alert out of the alert queue.
+#define GEAR_QUEUE_SIZE 16
+
+typedef struct {
+  uint8_t vendor;
+  uint8_t sig;
+  uint8_t mac[6];
+  int8_t  rssi;
+  uint8_t channel;      // Wi-Fi channel; 0 for BLE
+  char    name[24];     // BLE device name, when the device sent one
+} GearHit;
+
+static GearHit gearQueue[GEAR_QUEUE_SIZE];
+static uint8_t gearQueueHead = 0;         // written by the radio tasks
+static uint8_t gearQueueTail = 0;         // read by loop()
+static portMUX_TYPE gearQueueMux = portMUX_INITIALIZER_UNLOCKED;
+
+static void gearEnqueue(uint8_t vendor, uint8_t sig, const uint8_t* mac,
+                        int rssi, uint8_t channel, const char* name) {
+  portENTER_CRITICAL(&gearQueueMux);
+  uint8_t next = (uint8_t)((gearQueueHead + 1) % GEAR_QUEUE_SIZE);
+  // A full queue means loop() is behind. The hit is let go: the radio task
+  // passes the device on again a second later.
+  if (next != gearQueueTail) {
+    GearHit& hit = gearQueue[gearQueueHead];
+    hit.vendor = vendor;
+    hit.sig = sig;
+    memcpy(hit.mac, mac, sizeof(hit.mac));
+    hit.rssi = (int8_t)(rssi < -128 ? -128 : (rssi > 127 ? 127 : rssi));
+    hit.channel = channel;
+    size_t n = 0;
+    if (name) {
+      while (n + 1 < sizeof(hit.name) && name[n]) { hit.name[n] = name[n]; n++; }
+    }
+    hit.name[n] = '\0';
+    gearQueueHead = next;
+  }
+  portEXIT_CRITICAL(&gearQueueMux);
+}
+
+static bool gearDequeue(GearHit* out) {
+  portENTER_CRITICAL(&gearQueueMux);
+  bool have = gearQueueHead != gearQueueTail;
+  if (have) {
+    *out = gearQueue[gearQueueTail];
+    gearQueueTail = (uint8_t)((gearQueueTail + 1) % GEAR_QUEUE_SIZE);
+  }
+  portEXIT_CRITICAL(&gearQueueMux);
+  return have;
+}
+
+// A device in range sends many frames a second; loop() needs to hear of it
+// about once a second. Each radio task keeps its own short memory of the
+// devices it passed on last (no lock: a table belongs to one task).
+#define GEAR_SEEN_SLOTS      8
+#define GEAR_ENQUEUE_MIN_MS  1000
+
+typedef struct {
+  uint8_t  mac[6];
+  uint32_t at;
+  bool     used;
+} GearSeen;
+
+static GearSeen gearSeenWifi[GEAR_SEEN_SLOTS];   // Wi-Fi task only
+
+// True when this device was not let through during the last minGapMs.
+static bool gearThrottleFor(GearSeen* table, const uint8_t* mac, uint32_t now,
+                            uint32_t minGapMs) {
+  int freeSlot = -1;
+  int oldest = 0;
+  uint32_t oldestAge = 0;
+  for (int i = 0; i < GEAR_SEEN_SLOTS; i++) {
+    if (!table[i].used) {
+      if (freeSlot < 0) freeSlot = i;
+      continue;
+    }
+    uint32_t age = now - table[i].at;
+    if (memcmp(table[i].mac, mac, 6) == 0) {
+      if (age < minGapMs) return false;
+      table[i].at = now;
+      return true;
+    }
+    if (age >= oldestAge) { oldestAge = age; oldest = i; }
+  }
+  int slot = (freeSlot >= 0) ? freeSlot : oldest;
+  memcpy(table[slot].mac, mac, 6);
+  table[slot].at = now;
+  table[slot].used = true;
+  return true;
+}
+
+static inline bool gearThrottle(GearSeen* table, const uint8_t* mac, uint32_t now) {
+  return gearThrottleFor(table, mac, now, GEAR_ENQUEUE_MIN_MS);
+}
+
+// loop()'s list of gear it knows about. Not saved: it describes who is
+// around right now.
+#define GEAR_MAX_DEVICES    24
+#define GEAR_REPORT_MS      30000   // a device that stays is reported this often
+#define GEAR_REDISCOVER_MS  60000   // silent this long and then back: found again
+
+typedef struct {
+  uint8_t  mac[6];
+  uint8_t  vendor;
+  uint8_t  sig;
+  int8_t   rssi;
+  uint8_t  channel;
+  char     name[24];
+  uint32_t firstSeen;
+  uint32_t lastSeen;
+  uint32_t lastReport;
+  uint16_t count;
+  bool     used;
+} GearDevice;
+
+static GearDevice gearDevices[GEAR_MAX_DEVICES];
+static uint32_t gearFound[GEAR_VENDOR_COUNT];   // devices found since boot, by vendor
 
 // ============================================================
 // DETECTION TABLE  (on-device storage, persisted to SPIFFS)
@@ -430,6 +737,15 @@ static bool cydFlashActive = false;
 // WIFI, 2 = overlay saying BLE. The overlay is painted once, not every pass.
 static uint8_t cydFlashPainted = 0;
 
+// Banner for other vendors' gear (Axon, Motorola Solutions): blue, shorter
+// than FLOCK FOUND and never painted over it. Rows go to a file of their own.
+#define CYD_GEAR_BANNER_MS 4000
+#define CYD_GEAR_FILE      "/gear.csv"
+static uint8_t cydGearBannerVendor = GEAR_NONE;    // vendor to show; GEAR_NONE = no banner
+static unsigned long cydGearBannerStartMs = 0;
+static uint8_t cydGearBannerPainted = GEAR_NONE;   // vendor whose banner is on the panel now
+static uint32_t cydGearCsvRows = 0;
+
 // ── Phone link (BLE UART) ────────────────────────────────────
 // Threading: the Bluetooth host task runs the BLE callbacks, loop() runs
 // everything else. The two only meet in the small structures below that have
@@ -478,7 +794,15 @@ typedef struct {
 static CydLineReader cydBleRxLine;    // Bluetooth host task only
 static CydLineReader cydSerialLine;   // loop task only
 
-// BLE Flock battery detection state (loop task only)
+// What a BLE advertisement matched, strongest first.
+#define BLE_KIND_NONE        0
+#define BLE_KIND_BATTERY     1   // battery pack: Penguin / FS Ext Battery name, XUNTONG data
+#define BLE_KIND_RAVEN       2   // Raven gunshot detector: one of its services
+#define BLE_KIND_FLOCK_GATT  3   // Flock accessory service
+#define BLE_KIND_WEAK_RAVEN  4   // other number inside the Raven block: noted, not reported
+#define BLE_KIND_WEAK_DFU    5   // Nordic firmware-update mode: noted, not reported
+
+// BLE Flock detection state (loop task only)
 typedef struct {
   char     mac[18];
   char     name[32];
@@ -488,6 +812,7 @@ typedef struct {
   uint32_t lastReport;     // millis() of the last JSON/CSV/flash for this beacon
   uint16_t count;
   bool     isXuntong;
+  uint8_t  kind;           // BLE_KIND_*, the strongest signature seen so far
 } BleFlockDetection;
 
 static BleFlockDetection bleFlockDetections[CYD_BLE_FLOCK_MAX_DETECTIONS];
@@ -502,12 +827,18 @@ typedef struct {
   char    name[32];
   int8_t  rssi;
   bool    isXuntong;
+  uint8_t kind;            // BLE_KIND_*
 } BleFlockHit;
 static BleFlockHit bleFlockQueue[CYD_BLE_FLOCK_QUEUE_SIZE];
 static uint8_t bleFlockQueueHead = 0;         // written by the scan callback
 static uint8_t bleFlockQueueTail = 0;         // read by loop()
 static uint32_t bleFlockQueueDrops = 0;
 static portMUX_TYPE bleFlockQueueMux = portMUX_INITIALIZER_UNLOCKED;
+
+// Short memories of the scan callback (Bluetooth host task only): gear it
+// passed on, and weak matches it passed on.
+static GearSeen gearSeenBle[GEAR_SEEN_SLOTS];
+static GearSeen bleWeakSeen[GEAR_SEEN_SLOTS];
 
 static void cydBleWriteBytes(const uint8_t* data, size_t len);
 static uint32_t cydBleFlockQueueDropCount();
@@ -700,6 +1031,15 @@ static bool IRAM_ATTR matchOuiRaw(const uint8_t* mac) {
   return false;
 }
 
+static bool matchGatedOui(const uint8_t* mac) {
+  for (size_t i = 0; i < OUI_GATED_COUNT; i++) {
+    if (mac[0] == gated_oui_bytes[i][0] &&
+        mac[1] == gated_oui_bytes[i][1] &&
+        mac[2] == gated_oui_bytes[i][2]) return true;
+  }
+  return false;
+}
+
 static char* strcasestr_local(const char* haystack, const char* needle) {
   if (!*needle) return (char*)haystack;
   for (; *haystack; ++haystack) {
@@ -725,7 +1065,14 @@ static const char* channelModeName() {
 }
 
 static inline uint16_t channelFreqMhz(uint8_t ch) {
-  return (ch >= 1 && ch <= 14) ? (uint16_t)(2407 + 5 * ch) : 0;
+  if (ch >= 1 && ch <= 13) return (uint16_t)(2407 + 5 * ch);
+  if (ch == 14) return 2484;
+  if (ch >= 32 && ch <= 177) return (uint16_t)(5000 + 5 * ch);   // 5 GHz
+  return 0;
+}
+
+static inline const char* channelBandName(uint8_t ch) {
+  return (ch > 14) ? "wifi_5ghz" : "wifi_2_4ghz";
 }
 
 static bool shouldSuppressDuplicate(const char* macStr) {
@@ -763,6 +1110,40 @@ static void applyInitialChannel() {
   lastHop = millis();  // start dwell timer precisely when channel is first set
 }
 
+#if CHANNEL_MODE != CHANNEL_MODE_SINGLE
+// Tunes to the next channel of the hop list. A channel the driver refuses
+// (a 5 GHz channel the configured country does not have, say) is reported
+// once and passed over, and the one after it is tried straight away. Before,
+// a refused channel cost a whole dwell period with the radio still parked on
+// the previous channel while currentChannel claimed the new one.
+static void hopToNextChannel() {
+#if CHANNEL_MODE == CHANNEL_MODE_CUSTOM
+  const uint8_t* list = customChannels;
+  const size_t count = customChannelCount;
+  size_t& index = customChannelIndex;
+#else
+  const uint8_t* list = fullHopChannels;
+  const size_t count = fullHopChannelCount;
+  size_t& index = fullHopIndex;
+#endif
+  static uint32_t reported = 0;          // list entries already reported as refused
+  for (size_t tries = 0; tries < count; tries++) {
+    index = (index + 1) % count;
+    uint8_t ch = list[index];
+    esp_err_t err = esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+    if (err == ESP_OK) {
+      currentChannel = ch;
+      return;
+    }
+    if (index < 32 && !(reported & (1UL << index))) {
+      reported |= (1UL << index);
+      dualPrintf("[flockyou] channel %u refused by the radio (esp_err 0x%x), passing over it\n",
+                 (unsigned)ch, (unsigned)err);
+    }
+  }
+}
+#endif
+
 static void updateChannelMode() {
   if (sniffingStopped) return;
 #if CHANNEL_MODE == CHANNEL_MODE_SINGLE
@@ -773,22 +1154,22 @@ static void updateChannelMode() {
   return;
 #else
   if (millis() - lastHop < CHANNEL_DWELL_MS) return;
-  #if CHANNEL_MODE == CHANNEL_MODE_CUSTOM
-    customChannelIndex = (customChannelIndex + 1) % customChannelCount;
-    currentChannel = customChannels[customChannelIndex];
-  #else
-    fullHopIndex = (fullHopIndex + 1) % fullHopChannelCount;
-    currentChannel = fullHopChannels[fullHopIndex];
-  #endif
-  esp_wifi_set_channel(currentChannel, WIFI_SECOND_CHAN_NONE);
+  hopToNextChannel();
   lastHop = millis();
 #endif
 }
 
 static void printHeartbeat() {
   if (millis() - lastHeartbeat >= HEARTBEAT_MS) {
+#if FY_DUAL_BAND
+    // Frame counts too: the quickest way to see whether 5 GHz is being heard.
+    dualPrintf("[flockyou] scanning (ch=%u mode=%s det=%d rx=%lu rx_5ghz=%lu)\n",
+                  currentChannel, channelModeName(), fyDetCount,
+                  (unsigned long)wifiRxFrames, (unsigned long)wifiRxFrames5g);
+#else
     dualPrintf("[flockyou] scanning (ch=%u mode=%s det=%d)\n",
                   currentChannel, channelModeName(), fyDetCount);
+#endif
     lastHeartbeat = millis();
   }
 }
@@ -1226,7 +1607,8 @@ static void cydFormatClock(char* out, size_t cap, unsigned long now) {
   int32_t daySec = (int32_t)(localSec % 86400);
   if (daySec < 0) daySec += 86400;
 
-  snprintf(out, cap, "%02d:%02d", daySec / 3600, (daySec % 3600) / 60);
+  // (casts: int32_t is "long" for the compilers of the newer Arduino core)
+  snprintf(out, cap, "%02d:%02d", (int)(daySec / 3600), (int)((daySec % 3600) / 60));
 }
 
 static uint16_t cydBoolColor(bool ok) {
@@ -1337,6 +1719,8 @@ static void cydEmitPairStatus() {
       "\"queue_drops\":%lu,"
       "\"ble_queue_drops\":%lu,"
       "\"ble_tx_drops\":%lu,"
+      "\"gear_axon\":%lu,"
+      "\"gear_motorola\":%lu,"
       "\"method_counts\":{\"oui_addr2\":%lu,\"oui_addr1\":%lu,\"oui_addr3\":%lu,\"ssid\":%lu,\"wildcard_probe\":%lu,\"hidden_ssid\":%lu,\"wildcard_probe_ie_sig\":%lu}}\n",
       CYD_PAIR_NAME,
       CYD_FW_VERSION,
@@ -1355,6 +1739,8 @@ static void cydEmitPairStatus() {
       (unsigned long)alertQueueDrops,
       (unsigned long)cydBleFlockQueueDropCount(),
       (unsigned long)cydBleTxDrops,
+      (unsigned long)gearFound[GEAR_AXON],
+      (unsigned long)gearFound[GEAR_MOTOROLA],
       (unsigned long)methodCounts[ALERT_OUI_ADDR2],
       (unsigned long)methodCounts[ALERT_OUI_ADDR1],
       (unsigned long)methodCounts[ALERT_OUI_ADDR3],
@@ -1491,6 +1877,34 @@ static void cydDrawUi(bool force = false) {
   if (cydFlashPainted) {
     // The overlay is over (timed out or dismissed) but still on the panel.
     cydFlashPainted = 0;
+    force = true;
+  }
+
+  // Banner for another vendor's gear. Comes after FLOCK FOUND, so that one
+  // always wins; painted once, like the overlay.
+  if (cydGearBannerVendor != GEAR_NONE) {
+    if (now - cydGearBannerStartMs < CYD_GEAR_BANNER_MS) {
+      if (force || cydGearBannerPainted != cydGearBannerVendor) {
+        tft.fillScreen(CYD_COLOR_BLUE);
+        tft.setTextDatum(MC_DATUM);
+        tft.setTextSize(3);
+        tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_BLUE);
+        tft.drawString(cydGearBannerVendor == GEAR_AXON ? "AXON" : "MOTOROLA",
+                       cydScreenW / 2, cydScreenH / 2 - 14);
+        tft.setTextSize(2);
+        tft.drawString("GEAR NEARBY", cydScreenW / 2, cydScreenH / 2 + 18);
+        tft.setTextSize(1);
+        tft.drawString("touch to dismiss", cydScreenW / 2, cydScreenH / 2 + 46);
+        tft.setTextDatum(TL_DATUM);  // restore default
+        cydGearBannerPainted = cydGearBannerVendor;
+      }
+      return;  // skip normal UI while the banner is showing
+    }
+    cydGearBannerVendor = GEAR_NONE;
+  }
+  if (cydGearBannerPainted != GEAR_NONE) {
+    // The banner is over but still on the panel.
+    cydGearBannerPainted = GEAR_NONE;
     force = true;
   }
 
@@ -1776,6 +2190,14 @@ static void cydTouchTick() {
       cydLastTouchDown = down;
       return;
     }
+    // The same for the gear banner
+    if (cydGearBannerVendor != GEAR_NONE) {
+      cydGearBannerVendor = GEAR_NONE;
+      cydDrawUi(true);
+      dualPrintf("[cyd] touch -> gear banner dismissed\n");
+      cydLastTouchDown = down;
+      return;
+    }
 
     cydScreen = (CydScreen)(((uint8_t)cydScreen + 1) % SCREEN_COUNT);
     cydDrawUi(true);
@@ -1849,6 +2271,62 @@ static void cydRecordDetection(const char* mac, const char* oui, const char* met
   cydFlashActive = true;
   cydFlashStartMs = millis();
   cydDrawUi(false);
+}
+
+// A device name as one CSV field: every character that could break the row
+// or be read as a formula is replaced.
+static void cydCsvField(char* out, size_t cap, const char* in) {
+  size_t o = 0;
+  for (size_t i = 0; in && in[i] && o + 1 < cap; i++) {
+    unsigned char c = (unsigned char)in[i];
+    bool plain = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 c == ' ' || c == '_' || c == '.' || c == ':' || c == '#' || (c == '-' && o > 0);
+    out[o++] = plain ? (char)c : '_';
+  }
+  out[o] = '\0';
+}
+
+// One row in /gear.csv. The file gets its header line when it is first made.
+static void cydLogGearCsv(const GearDevice& d, const char* macStr, const char* oui,
+                          uint16_t freqMhz) {
+  if (!cydSdReady) return;
+  bool isNewFile = !SD.exists(CYD_GEAR_FILE);
+  File f = SD.open(CYD_GEAR_FILE, FILE_APPEND);
+  if (!f) {
+    cydSdFailures++;
+    return;
+  }
+  if (isNewFile) {
+    f.println("millis,vendor,mac,oui,signature,rssi,channel,frequency_mhz,lat,lon,accuracy_m,gps_age_ms,name,count");
+  }
+  char name[sizeof(d.name)];
+  cydCsvField(name, sizeof(name), d.name);
+  unsigned long now = millis();
+  f.printf("%lu,%s,%s,%s,%s,%d,%u,%u,",
+           now, gearVendorName(d.vendor), macStr, oui, gearSigName(d.sig),
+           (int)d.rssi, (unsigned)d.channel, (unsigned)freqMhz);
+  if (cydGps.hasFix) {
+    f.printf("%.6f,%.6f,%.1f,%ld,",
+             cydGps.lat, cydGps.lng, cydGps.accuracyM, (long)(now - cydGps.lastFixMs));
+  } else {
+    f.print(",,,,");
+  }
+  f.printf("%s,%u\n", name, (unsigned)d.count);
+  f.close();
+  cydGearCsvRows++;
+}
+
+// What the board itself does with a piece of gear that is being reported:
+// one row in /gear.csv, and the banner when the device is newly found.
+// Loop task only.
+static void cydGearRecord(const GearDevice& d, const char* macStr, const char* oui,
+                          uint16_t freqMhz, bool fresh) {
+  cydLogGearCsv(d, macStr, oui, freqMhz);
+  if (fresh) {
+    cydGearBannerVendor = d.vendor;
+    cydGearBannerStartMs = millis();
+    cydDrawUi(false);
+  }
 }
 
 static void cydEmitSimulatedDetection() {
@@ -2355,7 +2833,8 @@ static void cydSerialTick() {
 // and beep by itself, at the same time as loop() did on the other core.
 
 // Bluetooth host task.
-static void cydBleFlockEnqueue(const uint8_t* mac, const char* name, int rssi, bool isXuntong) {
+static void cydBleFlockEnqueue(const uint8_t* mac, const char* name, int rssi,
+                               bool isXuntong, uint8_t kind) {
   portENTER_CRITICAL(&bleFlockQueueMux);
   uint8_t next = (uint8_t)((bleFlockQueueHead + 1) % CYD_BLE_FLOCK_QUEUE_SIZE);
   if (next == bleFlockQueueTail) {
@@ -2366,6 +2845,7 @@ static void cydBleFlockEnqueue(const uint8_t* mac, const char* name, int rssi, b
     strlcpy(hit.name, name ? name : "", sizeof(hit.name));
     hit.rssi = (int8_t)(rssi < -128 ? -128 : (rssi > 127 ? 127 : rssi));
     hit.isXuntong = isXuntong;
+    hit.kind = kind;
     bleFlockQueueHead = next;
   }
   portEXIT_CRITICAL(&bleFlockQueueMux);
@@ -2389,6 +2869,59 @@ static uint32_t cydBleFlockQueueDropCount() {
   return drops;
 }
 
+// ── What the scan callback looks for ─────────────────────────
+//
+// Battery pack (Ryan O'Horo; Flock camera firmware dump of 2026-09-16 as
+// published by upstream flock-you): the names "Penguin-" + 10 digits, 10
+// digits alone, "FS Ext Battery"; manufacturer data of company 0x09C8
+// (XUNTONG).
+//
+// Flock accessory service e8ccbb38-9532-46a8-9fe5-1814df172e6f (same dump).
+//
+// Raven gunshot detector (GainSec's raven_configurations.json, firmware
+// 1.2.0 and 1.3.1): services 0x3100 GPS, 0x3200 power, 0x3300 network,
+// 0x3400 uploads, 0x3500 errors. Raven firmware 1.1.7 only has standard
+// services (0x180A, 0x1809, 0x1819) that countless other devices have; those
+// are not matched.
+//
+// Noted on the log but not reported as a detection:
+//   - any other number from 0x3101 to 0x34FF, which nobody has documented;
+//   - Nordic's firmware-update service 00001530-1212-efde-1523-785feabcd123
+//     and the name "DfuTarg". A battery pack shows them while it is being
+//     updated, and so does every other gadget built on a Nordic chip.
+//
+// A service is seen only if the device lists it in its advertisement: the
+// board never connects to anything.
+//
+// The same callback recognises other vendors' gear (see OTHER VENDORS' GEAR).
+
+// 128-bit service numbers in the byte order of an advertisement (least
+// significant byte first), which is also how the BLE library keeps them.
+static const uint8_t FLOCK_ACCESSORY_UUID_LE[16] = {
+  0x6f, 0x2e, 0x17, 0xdf, 0x14, 0x18, 0xe5, 0x9f, 0xa8, 0x46, 0x32, 0x95, 0x38, 0xbb, 0xcc, 0xe8
+};
+static const uint8_t NORDIC_DFU_UUID_LE[16] = {
+  0x23, 0xd1, 0xbc, 0xea, 0x5f, 0x78, 0x23, 0x15, 0xde, 0xef, 0x12, 0x12, 0x30, 0x15, 0x00, 0x00
+};
+
+static uint8_t cydBleKindForService16(uint16_t uuid16) {
+  switch (uuid16) {
+    case 0x3100: case 0x3200: case 0x3300: case 0x3400: case 0x3500:
+      return BLE_KIND_RAVEN;
+    default:
+      break;
+  }
+  if (uuid16 > 0x3100 && uuid16 < 0x3500) return BLE_KIND_WEAK_RAVEN;
+  return BLE_KIND_NONE;
+}
+
+// The stronger of two kinds; BLE_KIND_NONE is the weakest.
+static uint8_t cydBleStrongerKind(uint8_t a, uint8_t b) {
+  if (a == BLE_KIND_NONE) return b;
+  if (b == BLE_KIND_NONE) return a;
+  return a < b ? a : b;
+}
+
 class BleFlockAdvertisedCallbacks : public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice advertisedDevice) override {
     int rssi = advertisedDevice.getRSSI();
@@ -2402,8 +2935,10 @@ class BleFlockAdvertisedCallbacks : public BLEAdvertisedDeviceCallbacks {
     memcpy(mac, *address.getNative(), sizeof(mac));
 
     std::string name = advertisedDevice.getName();
-    bool isFlock = false;
+    uint8_t kind = BLE_KIND_NONE;         // strongest Flock signature in this advertisement
     bool isXuntong = false;
+    uint8_t gearVendor = GEAR_NONE;
+    uint8_t gearSig = GEAR_SIG_BLE_OUI;
 
     // Check device name patterns
     if (!name.empty()) {
@@ -2413,11 +2948,11 @@ class BleFlockAdvertisedCallbacks : public BLEAdvertisedDeviceCallbacks {
         for (size_t i = 8; i < 18; i++) {
           if (name[i] < '0' || name[i] > '9') { allDigits = false; break; }
         }
-        if (allDigits) isFlock = true;
+        if (allDigits) kind = BLE_KIND_BATTERY;
       }
       // "FS Ext Battery"
       else if (name == "FS Ext Battery") {
-        isFlock = true;
+        kind = BLE_KIND_BATTERY;
       }
       // Pure 10-digit name (post March 2025 Penguin firmware update)
       // Cross-check against known Flock OUI prefixes to reduce false positives
@@ -2440,26 +2975,94 @@ class BleFlockAdvertisedCallbacks : public BLEAdvertisedDeviceCallbacks {
                 mac[1] == oui_laa_bytes[i][1] &&
                 mac[2] == oui_laa_bytes[i][2]) { ouiMatch = true; break; }
           }
-          if (ouiMatch) isFlock = true;
+          if (ouiMatch) kind = BLE_KIND_BATTERY;
         }
+      }
+      // A Nordic chip waiting for new firmware
+      else if (name == "DfuTarg") {
+        kind = BLE_KIND_WEAK_DFU;
       }
     }
 
-    // Check for XUNTONG manufacturer specific data (Company ID 0x09C8)
+    // Manufacturer data: its first two bytes are the maker's company number
     if (advertisedDevice.haveManufacturerData()) {
       std::string mdata = advertisedDevice.getManufacturerData();
       if (mdata.length() >= 2) {
         uint16_t companyId = (uint16_t)((uint8_t)mdata[0] | ((uint8_t)mdata[1] << 8));
         if (companyId == XUNTONG_COMPANY_ID) {
-          isFlock = true;
+          kind = BLE_KIND_BATTERY;
           isXuntong = true;
+        }
+        uint8_t vendor = gearVendorForBleCompany(companyId);
+        if (vendor != GEAR_NONE) {
+          gearVendor = vendor;
+          gearSig = GEAR_SIG_BLE_COMPANY;
         }
       }
     }
 
-    if (!isFlock) return;
+    // Services the advertisement lists
+    int serviceCount = advertisedDevice.getServiceUUIDCount();
+    for (int i = 0; i < serviceCount; i++) {
+      BLEUUID uuid = advertisedDevice.getServiceUUID(i);
+      esp_bt_uuid_t* native = uuid.getNative();
+      if (!native) continue;               // the library hands out null for an unset number
+      if (native->len == ESP_UUID_LEN_16) {
+        uint16_t uuid16 = native->uuid.uuid16;
+        kind = cydBleStrongerKind(kind, cydBleKindForService16(uuid16));
+        if (gearVendor == GEAR_NONE) {
+          uint8_t vendor = gearVendorForBleService(uuid16);
+          if (vendor != GEAR_NONE) {
+            gearVendor = vendor;
+            gearSig = GEAR_SIG_BLE_SERVICE;
+          }
+        }
+      } else if (native->len == ESP_UUID_LEN_128) {
+        if (memcmp(native->uuid.uuid128, FLOCK_ACCESSORY_UUID_LE, 16) == 0) {
+          kind = cydBleStrongerKind(kind, BLE_KIND_FLOCK_GATT);
+        } else if (memcmp(native->uuid.uuid128, NORDIC_DFU_UUID_LE, 16) == 0) {
+          kind = cydBleStrongerKind(kind, BLE_KIND_WEAK_DFU);
+        }
+      }
+    }
 
-    cydBleFlockEnqueue(mac, name.c_str(), rssi, isXuntong);
+    // Service data: a vendor's registered number often travels here instead
+    if (gearVendor == GEAR_NONE) {
+      int dataCount = advertisedDevice.getServiceDataUUIDCount();
+      for (int i = 0; i < dataCount; i++) {
+        BLEUUID uuid = advertisedDevice.getServiceDataUUID(i);
+        esp_bt_uuid_t* native = uuid.getNative();
+        if (!native || native->len != ESP_UUID_LEN_16) continue;
+        uint8_t vendor = gearVendorForBleService(native->uuid.uuid16);
+        if (vendor != GEAR_NONE) {
+          gearVendor = vendor;
+          gearSig = GEAR_SIG_BLE_SERVICE;
+          break;
+        }
+      }
+    }
+
+    // A public address from one of the vendors' MAC blocks. Random addresses
+    // are left alone: their first bytes are not a maker's prefix.
+    if (gearVendor == GEAR_NONE &&
+        advertisedDevice.getAddressType() == BLE_ADDR_TYPE_PUBLIC) {
+      uint8_t vendor = gearVendorForMac(mac);
+      if (vendor != GEAR_NONE) {
+        gearVendor = vendor;
+        gearSig = GEAR_SIG_BLE_OUI;
+      }
+    }
+
+    uint32_t now = millis();
+    if (gearVendor != GEAR_NONE && gearThrottle(gearSeenBle, mac, now)) {
+      gearEnqueue(gearVendor, gearSig, mac, rssi, 0, name.c_str());
+    }
+
+    if (kind == BLE_KIND_NONE) return;
+    // Weak matches are only noted; once a second per device is plenty.
+    if (kind >= BLE_KIND_WEAK_RAVEN && !gearThrottle(bleWeakSeen, mac, now)) return;
+
+    cydBleFlockEnqueue(mac, name.c_str(), rssi, isXuntong, kind);
   }
 };
 
@@ -2494,13 +3097,53 @@ static BleFlockDetection* cydBleFlockFind(const char* macStr, uint32_t now, bool
   return &d;
 }
 
+// "detection_method" in the JSON event, the method column of /flock.csv and
+// the word on the log line, by kind.
+static const char* cydBleKindJsonMethod(uint8_t kind) {
+  switch (kind) {
+    case BLE_KIND_RAVEN:      return "ble_flock_raven";
+    case BLE_KIND_FLOCK_GATT: return "ble_flock_gatt";
+    default:                  return "ble_flock_battery";
+  }
+}
+static const char* cydBleKindCsvMethod(uint8_t kind) {
+  switch (kind) {
+    case BLE_KIND_RAVEN:      return "ble_raven";
+    case BLE_KIND_FLOCK_GATT: return "ble_flock_gatt";
+    default:                  return "ble_battery";
+  }
+}
+static const char* cydBleKindWord(uint8_t kind) {
+  switch (kind) {
+    case BLE_KIND_BATTERY:    return "battery";
+    case BLE_KIND_RAVEN:      return "raven";
+    case BLE_KIND_FLOCK_GATT: return "flock_gatt";
+    case BLE_KIND_WEAK_RAVEN: return "raven_range";
+    case BLE_KIND_WEAK_DFU:   return "nordic_dfu";
+    default:                  return "none";
+  }
+}
+
 // Takes the matches the scan callback queued and reports them. Loop task.
 static void cydBleFlockDrain() {
+  static GearSeen weakNoted[GEAR_SEEN_SLOTS];   // weak matches already put on the log
   BleFlockHit hit;
   while (cydBleFlockDequeue(&hit)) {
     char macStr[18];
     macToStr(hit.mac, macStr, sizeof(macStr));
     uint32_t now = millis();
+
+    // A weak match gets one line on the log per device and minute. It is not
+    // a detection: no event, no CSV row, no overlay, no sound.
+    if (hit.kind >= BLE_KIND_WEAK_RAVEN) {
+      if (gearThrottleFor(weakNoted, hit.mac, now, 60000)) {
+        char weakNameEsc[sizeof(hit.name) * 6 + 1];
+        jsonEscape(weakNameEsc, sizeof(weakNameEsc), hit.name);
+        dualPrintf("[flockyou] BLE weak match, not reported: %s kind=%s name=\"%s\" rssi=%d\n",
+                   macStr, cydBleKindWord(hit.kind), weakNameEsc, (int)hit.rssi);
+      }
+      continue;
+    }
 
     bool isNew = false;
     BleFlockDetection* d = cydBleFlockFind(macStr, now, &isNew);
@@ -2509,6 +3152,7 @@ static void cydBleFlockDrain() {
     if (!isNew && d->count < 0xFFFF) d->count++;
     d->lastSeen = now;
     d->rssi = hit.rssi;
+    d->kind = cydBleStrongerKind(d->kind, hit.kind);
     if (hit.name[0]) strlcpy(d->name, hit.name, sizeof(d->name));
     if (hit.isXuntong) d->isXuntong = true;
 
@@ -2525,7 +3169,7 @@ static void cydBleFlockDrain() {
     strlcpy(oui, macStr, sizeof(oui));     // "xx:xx:xx"
 
     // Display, one CSV row and the FLOCK FOUND overlay.
-    cydRecordDetection(macStr, oui, "ble_battery", d->rssi, 0, 2400, d->count);
+    cydRecordDetection(macStr, oui, cydBleKindCsvMethod(d->kind), d->rssi, 0, 2400, d->count);
 
     char gpsSuffix[180];
     cydFormatGpsSuffix(gpsSuffix, sizeof(gpsSuffix));
@@ -2534,7 +3178,7 @@ static void cydBleFlockDrain() {
 
     dualPrintf(
         "{\"event\":\"detection\","
-        "\"detection_method\":\"ble_flock_battery\","
+        "\"detection_method\":\"%s\","
         "\"protocol\":\"ble\","
         "\"mac_address\":\"%s\","
         "\"oui\":\"%s\","
@@ -2545,7 +3189,7 @@ static void cydBleFlockDrain() {
         "\"ssid\":\"\""
         "%s"
         "}\n",
-        macStr, oui, nameEsc, (int)d->rssi, gpsSuffix);
+        cydBleKindJsonMethod(d->kind), macStr, oui, nameEsc, (int)d->rssi, gpsSuffix);
 
     if (chirpWorthy) {
       newDetectChirp();
@@ -2555,8 +3199,9 @@ static void cydBleFlockDrain() {
 
     // The name is printed escaped here too: it is whatever the advertiser
     // chose, and a newline in it must not start a line of its own.
-    dualPrintf("[flockyou] BLE Flock detected: %s name=\"%s\" rssi=%d xuntong=%d count=%u\n",
-               macStr, nameEsc, (int)d->rssi, d->isXuntong ? 1 : 0, (unsigned)d->count);
+    dualPrintf("[flockyou] BLE Flock detected: %s name=\"%s\" rssi=%d xuntong=%d count=%u kind=%s\n",
+               macStr, nameEsc, (int)d->rssi, d->isXuntong ? 1 : 0, (unsigned)d->count,
+               cydBleKindWord(d->kind));
   }
 }
 
@@ -2658,7 +3303,7 @@ static void emitDetectionJSON(const char* mac, const char* method,
   dualPrintf(
       "{\"event\":\"detection\","
       "\"detection_method\":\"wifi_%s\","
-      "\"protocol\":\"wifi_2_4ghz\","
+      "\"protocol\":\"%s\","
       "\"mac_address\":\"%s\","
       "\"oui\":\"%s\","
       "\"device_name\":\"\","
@@ -2671,7 +3316,7 @@ static void emitDetectionJSON(const char* mac, const char* method,
       "%s"
 #endif
       "}\n",
-      method, mac, oui, rssi,
+      method, channelBandName(ch), mac, oui, rssi,
       (unsigned)ch, (unsigned)channelFreqMhz(ch), ssidEsc,
       confidence ? confidence : "unknown"
 #if CYD_BUILD
@@ -2804,6 +3449,22 @@ static const char* alertConfidence(AlertType t) {
 }
 
 
+// What v1.6.0 added to the sniffer lives in these two functions, out of line
+// and outside IRAM. The sniffer runs in the Wi-Fi task and no task runs
+// while the flash cache is off, so nothing here needs to be in IRAM, and on
+// the ESP32 with Bluetooth and Wi-Fi both in use there is little of it left.
+static void __attribute__((noinline)) sniffGear(const uint8_t* addr2, int8_t rssi, uint8_t ch) {
+  uint8_t vendor = gearVendorForMac(addr2);
+  if (vendor != GEAR_NONE && gearThrottle(gearSeenWifi, addr2, millis())) {
+    gearEnqueue(vendor, GEAR_SIG_WIFI_OUI, addr2, rssi, ch, nullptr);
+  }
+}
+
+static bool __attribute__((noinline)) sniffGatedProbe(const uint8_t* addr2, const uint8_t* body,
+                                                      int bodyLen) {
+  return matchGatedOui(addr2) && probeBodyMatchesPrimary(body, bodyLen);
+}
+
 static void IRAM_ATTR wifiSniffer(void* buf, wifi_promiscuous_pkt_type_t type) {
   if (!buf || sniffingStopped) return;
 
@@ -2822,9 +3483,14 @@ static void IRAM_ATTR wifiSniffer(void* buf, wifi_promiscuous_pkt_type_t type) {
   wifi_ieee80211_mac_hdr_t*    hdr = (wifi_ieee80211_mac_hdr_t*)pkt->payload;
   int8_t rssi = pkt->rx_ctrl.rssi;
 
-  wifiRxFrames++;
-  if (type == WIFI_PKT_MGMT) wifiRxMgmtFrames++;
-  if (type == WIFI_PKT_DATA) wifiRxDataFrames++;
+  // (written out: "++" on a volatile is deprecated in the C++ the newer
+  // Arduino core compiles as)
+  wifiRxFrames = wifiRxFrames + 1;
+  if (type == WIFI_PKT_MGMT) wifiRxMgmtFrames = wifiRxMgmtFrames + 1;
+  if (type == WIFI_PKT_DATA) wifiRxDataFrames = wifiRxDataFrames + 1;
+#if FY_DUAL_BAND
+  if (pkt->rx_ctrl.channel > 14) wifiRxFrames5g = wifiRxFrames5g + 1;
+#endif
 
   if (rssi < RSSI_MIN) return;
 
@@ -2837,6 +3503,11 @@ static void IRAM_ATTR wifiSniffer(void* buf, wifi_promiscuous_pkt_type_t type) {
     ftype = (fc0 >> 2) & 0x03;
     subtype = (fc0 >> 4) & 0x0F;
   }
+
+  // --- Other vendors' gear: the transmitter's address only ---
+  // (A frame sent TO such a device says where its access point is, not
+  // where the device is.)
+  sniffGear(hdr->addr2, rssi, ch);
 
   // --- OUI check: addr2 (transmitter/source) ---
   //
@@ -2888,6 +3559,13 @@ static void IRAM_ATTR wifiSniffer(void* buf, wifi_promiscuous_pkt_type_t type) {
     if (!emitted) {
       enqueueAlert(ALERT_OUI_ADDR2, hdr->addr2, rssi, ch, nullptr, "addr2");
     }
+  } else if (isMgmt && ftype == 0 && subtype == 4 &&
+             sniffGatedProbe(hdr->addr2, pkt->payload + sizeof(wifi_ieee80211_mac_hdr_t),
+                             (int)pkt->rx_ctrl.sig_len - (int)sizeof(wifi_ieee80211_mac_hdr_t))) {
+    // A prefix from the gated list whose probe request also carries Flock's
+    // fingerprint.
+    enqueueAlert(ALERT_WILDCARD_PROBE_IE_SIG, hdr->addr2, rssi, ch,
+                 nullptr, "probe_req");
   }
 
 #if CHECK_ADDR1
@@ -2947,6 +3625,136 @@ static void IRAM_ATTR wifiSniffer(void* buf, wifi_promiscuous_pkt_type_t type) {
     }
   }
 #endif
+}
+
+// ============================================================
+// GEAR REPORTING — called from loop()
+// ============================================================
+
+static void gearBeep() {
+#if USE_BUZZER
+  static uint32_t lastBeepAt = 0;
+  static bool beeped = false;
+  uint32_t now = millis();
+  if (beeped && now - lastBeepAt < GEAR_BEEP_MIN_GAP_MS) return;
+  beeped = true;
+  lastBeepAt = now;
+  tone(BUZZER_PIN, GEAR_BEEP_HZ); delay(GEAR_BEEP_NOTE_MS); noTone(BUZZER_PIN);
+#endif
+}
+
+// Finds the entry for a device, or makes one. When the list is full the
+// entry that has been silent the longest is reused.
+static GearDevice* gearFind(const GearHit& hit, uint32_t now, bool* outIsNew) {
+  int freeSlot = -1;
+  int oldest = 0;
+  uint32_t oldestAge = 0;
+  for (int i = 0; i < GEAR_MAX_DEVICES; i++) {
+    if (!gearDevices[i].used) {
+      if (freeSlot < 0) freeSlot = i;
+      continue;
+    }
+    if (memcmp(gearDevices[i].mac, hit.mac, 6) == 0) {
+      *outIsNew = false;
+      return &gearDevices[i];
+    }
+    uint32_t age = now - gearDevices[i].lastSeen;
+    if (age >= oldestAge) { oldestAge = age; oldest = i; }
+  }
+  GearDevice& d = gearDevices[(freeSlot >= 0) ? freeSlot : oldest];
+  memset(&d, 0, sizeof(d));
+  memcpy(d.mac, hit.mac, sizeof(d.mac));
+  d.vendor = hit.vendor;
+  d.firstSeen = now;
+  d.lastSeen = now;
+  d.lastReport = now;
+  d.count = 1;
+  d.used = true;
+  if (hit.vendor < GEAR_VENDOR_COUNT) gearFound[hit.vendor]++;
+  *outIsNew = true;
+  return &d;
+}
+
+// One "gear" event: a log line, a JSON line and, on the CYD, a CSV row and
+// the banner. The JSON has no "detection_method" on purpose: readers that
+// take every line with that key for a camera (the dashboard, the phone app)
+// pass this one by.
+static void gearReport(const GearDevice& d, bool fresh) {
+  char macStr[18];
+  macToStr(d.mac, macStr, sizeof(macStr));
+  char oui[9];
+  ouiFromMac(d.mac, oui, sizeof(oui));
+  char nameEsc[sizeof(d.name) * 6 + 1];
+  jsonEscape(nameEsc, sizeof(nameEsc), d.name);
+  const bool overWifi = (d.sig == GEAR_SIG_WIFI_OUI);
+  const uint16_t freqMhz = overWifi ? channelFreqMhz(d.channel) : 2400;
+
+  dualPrintf("[flockyou] GEAR vendor=%s via=%s mac=%s name=\"%s\" rssi=%d ch=%u count=%u\n",
+             gearVendorName(d.vendor), gearSigName(d.sig), macStr, nameEsc,
+             (int)d.rssi, (unsigned)d.channel, (unsigned)d.count);
+
+#if CYD_BUILD
+  cydGearRecord(d, macStr, oui, freqMhz, fresh);
+  char gpsSuffix[180];
+  cydFormatGpsSuffix(gpsSuffix, sizeof(gpsSuffix));
+#endif
+
+  dualPrintf(
+      "{\"event\":\"gear\","
+      "\"vendor\":\"%s\","
+      "\"signature\":\"%s\","
+      "\"protocol\":\"%s\","
+      "\"mac_address\":\"%s\","
+      "\"oui\":\"%s\","
+      "\"device_name\":\"%s\","
+      "\"rssi\":%d,"
+      "\"channel\":%u,"
+      "\"frequency\":%u,"
+      "\"count\":%u"
+#if CYD_BUILD
+      "%s"
+#endif
+      "}\n",
+      gearVendorName(d.vendor), gearSigName(d.sig),
+      overWifi ? channelBandName(d.channel) : "ble",
+      macStr, oui, nameEsc, (int)d.rssi,
+      (unsigned)d.channel, (unsigned)freqMhz, (unsigned)d.count
+#if CYD_BUILD
+      , gpsSuffix
+#endif
+      );
+
+  if (fresh) gearBeep();
+}
+
+// Takes what the radio tasks queued and reports a device when it is found,
+// when it comes back after GEAR_REDISCOVER_MS, and every GEAR_REPORT_MS
+// while it stays. Reporting costs time (card, phone link, buzzer), so like
+// drainAlertQueue() this stops after ALERT_DRAIN_BUDGET_MS and carries on at
+// the next pass of loop(); what does not fit in the queue meanwhile is
+// queued again by the radio task a second later.
+static void gearDrain() {
+  const unsigned long startedAt = millis();
+  GearHit hit;
+  for (int handled = 0; handled < GEAR_QUEUE_SIZE; handled++) {
+    if (handled > 0 && millis() - startedAt >= ALERT_DRAIN_BUDGET_MS) break;
+    if (!gearDequeue(&hit)) break;
+    uint32_t now = millis();
+    bool isNew = false;
+    GearDevice* d = gearFind(hit, now, &isNew);
+    bool fresh = isNew || (now - d->lastSeen) > GEAR_REDISCOVER_MS;
+    if (!isNew && d->count < 0xFFFF) d->count++;
+    d->lastSeen = now;
+    d->vendor = hit.vendor;
+    d->sig = hit.sig;
+    d->rssi = hit.rssi;
+    d->channel = hit.channel;
+    if (hit.name[0]) strlcpy(d->name, hit.name, sizeof(d->name));
+
+    if (!fresh && (now - d->lastReport) < GEAR_REPORT_MS) continue;
+    d->lastReport = now;
+    gearReport(*d, fresh);
+  }
 }
 
 // ============================================================
@@ -3074,6 +3882,12 @@ void setup() {
   // BLE). At 115200 baud the default 256-byte receive buffer fills in 22 ms;
   // a bigger one keeps commands and NMEA from a PC intact meanwhile.
   Serial.setRxBufferSize(1024);
+#elif defined(CONFIG_IDF_TARGET_ESP32C5)
+  // The USB port of the ESP32-C5 sends from a 256-byte buffer unless asked
+  // otherwise. A detection is a log line plus a JSON line, about 320 bytes
+  // together, and with the zero timeout set below, whatever does not fit at
+  // once is dropped.
+  Serial.setTxBufferSize(2048);
 #endif
   Serial.begin(115200);
 #if !CYD_BUILD
@@ -3120,6 +3934,23 @@ void setup() {
   }
 
   WiFi.mode(WIFI_MODE_NULL);
+#if ESP_IDF_VERSION_MAJOR >= 5
+  // Arduino core 3.x (ESP-IDF 5, needed for the ESP32-C5). The init structure
+  // gains and loses fields from one SDK release to the next, so the
+  // hand-written one below cannot be used: start from the SDK's own defaults
+  // and only keep the driver from writing its settings to flash.
+  static wifi_init_config_t fyWifiCfg = WIFI_INIT_CONFIG_DEFAULT();
+  fyWifiCfg.nvs_enable = 0;
+  // The driver reports what it does to the default event loop. Nobody here
+  // listens, but the SDK expects the loop to exist before the driver starts.
+  // ESP_ERR_INVALID_STATE only says that it is there already.
+  {
+    esp_err_t loopErr = esp_event_loop_create_default();
+    if (loopErr != ESP_OK && loopErr != ESP_ERR_INVALID_STATE) {
+      dualPrintf("[flockyou] event loop not created (esp_err 0x%x)\n", (unsigned)loopErr);
+    }
+  }
+#else
   // Optimized WiFi init config — disables AMPDU, CSI, and NVS to reduce
   // overhead and free resources for promiscuous mode sniffing.
   // Modeled after the ESP32 Marauder's cfg2.
@@ -3148,6 +3979,7 @@ void setup() {
     .espnow_max_encrypt_num = 0,
     .magic = WIFI_INIT_CONFIG_MAGIC
   };
+#endif
   // Every step is checked. If the driver does not come up the board cannot
   // hear anything, and it has to say so rather than report "started" and
   // show SCAN.
@@ -3155,6 +3987,20 @@ void setup() {
   if (wifiErr == ESP_OK) wifiErr = esp_wifi_set_storage(WIFI_STORAGE_RAM);
   if (wifiErr == ESP_OK) wifiErr = esp_wifi_set_mode(WIFI_MODE_NULL);
   if (wifiErr == ESP_OK) wifiErr = esp_wifi_start();
+
+#if FY_DUAL_BAND
+  // Open both bands and give the driver a country whose channels it will
+  // accept. Neither step is fatal: if one is refused the board still works,
+  // and the hop passes over the channels it cannot tune to.
+  if (wifiErr == ESP_OK) {
+    esp_err_t countryErr = esp_wifi_set_country_code(FY_WIFI_COUNTRY, false);
+    esp_err_t bandErr = esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
+    if (countryErr != ESP_OK || bandErr != ESP_OK) {
+      dualPrintf("[flockyou] 5 GHz setup incomplete (country 0x%x, band mode 0x%x)\n",
+                 (unsigned)countryErr, (unsigned)bandErr);
+    }
+  }
+#endif
 
   if (wifiErr == ESP_OK) applyInitialChannel();
 
@@ -3176,6 +4022,8 @@ void setup() {
     dualPrintf("[flockyou] mode=%s dwell_ms=%u start_channel=%u rssi_min=%d spiffs=%d\n",
                   channelModeName(), CHANNEL_DWELL_MS, currentChannel,
                   RSSI_MIN, fySpiffsReady ? 1 : 0);
+    dualPrintf("[flockyou] firmware %s, bands: %s\n", FY_FW_VERSION,
+               FY_DUAL_BAND ? "2.4 GHz + 5 GHz" : "2.4 GHz");
   } else {
     fyWifiFailed = true;
     sniffingStopped = true;   // nothing to hop
@@ -3203,6 +4051,7 @@ void loop() {
 #endif
   updateChannelMode();
   drainAlertQueue();   // Serial.printf happens here, not in callback
+  gearDrain();         // other vendors' gear, from its own queue
   autosaveTick();      // periodic SPIFFS write if dirty
   heartbeatTick();     // audible beep-pair while a target is still in range
   ledTick();           // turn off LED after LED_FLASH_MS

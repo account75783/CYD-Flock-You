@@ -2,6 +2,37 @@
 
 All notable changes to CYD-Flock-You firmware are documented here.
 
+## [v1.6.0] — 2026-12-27
+
+Faster channel hop, the Flock identifiers published since v1.5.1, a separate class for Axon and Motorola Solutions equipment, and a first build for the ESP32-C5. The pairing protocol is unchanged for existing readers: BLE name, UUIDs, commands and every existing JSON field are as in v1.5.2. New: one event type (`gear`), two `detection_method` values, two `pair_status` fields. Checked against the FlockFree parser (v1.9.5 and the `cyd-test-build` branch): it ignores `gear` events and reads everything else as before.
+
+### Changed
+- **Channel dwell 750 ms → 250 ms** on the CYD. A round of the 13 channels takes 3.25 s instead of 9.75 s. The order is unchanged and still starts with 11, 6, 1.
+- **Flock prefix list brought in line with upstream flock-you (2026-11) and the 2026-07-16 revision of @NitekryDPaul's list:** `14:b5:cd` added; `f8:a2:d6` removed (taken out there after a false hit on a Sony media player). Networks named `Flock-…` are still found by name whatever their prefix: that covers the 8 `f8:a2:d6` records (1 % of 803) in `datasets/Flock-_______20240530_124303.csv`.
+- A channel the radio refuses is reported once and passed over at once. Before, the radio stayed on the previous channel for a whole dwell while the status line and the display showed the refused one.
+
+### Added
+- **`00:03:7f` counts only together with the probe-request fingerprint.** It is the address an Atheros radio uses when none was programmed, and the Flock camera firmware dump published upstream carries such defaults. Upstream matches the prefix on any frame; here a probe request from it is reported (`wifi_wildcard_probe_ie_sig`) only if it also carries Flock's fingerprint, because every other unprogrammed Atheros device has the prefix too.
+- **BLE: Flock accessory service** `e8ccbb38-9532-46a8-9fe5-1814df172e6f` (same firmware dump) → `detection_method` `ble_flock_gatt`, CSV method `ble_flock_gatt`.
+- **BLE: Raven gunshot detector** services `0x3100`, `0x3200`, `0x3300`, `0x3400`, `0x3500` (GainSec's `raven_configurations.json`, firmware 1.2.0 and 1.3.1) → `ble_flock_raven`, CSV method `ble_raven`. The standard services of Raven firmware 1.1.7 are not matched: countless other devices have them.
+- BLE: other service numbers from `0x3101` to `0x34FF`, Nordic's firmware-update service and the name `DfuTarg` are written to the log (`BLE weak match, not reported: …`, once a minute per device) and nothing else: no event, no row, no sound.
+- **Gear: Axon and Motorola Solutions equipment, kept apart from cameras.** Recognised by the vendor's registered MAC address blocks (Wi-Fi sender address, BLE public address), Bluetooth company ID and Bluetooth service numbers; the full list with sources is in [`datasets/gear_identifiers.md`](datasets/gear_identifiers.md). A device is reported when it appears, every 30 s while it stays, and again when it returns after 60 s of silence:
+  - a JSON line `{"event":"gear","vendor":"axon"|"motorola","signature":…,…}`. It has no `detection_method`, so the dashboard and the phone app do not take it for a camera;
+  - a log line `[flockyou] GEAR vendor=… via=… mac=…`;
+  - on the CYD: a row in **`/gear.csv`** (own file, `/flock.csv` is untouched), a blue `AXON` / `MOTOROLA` · `GEAR NEARBY` banner for 4 s (touch dismisses it; `FLOCK FOUND` always wins the screen) and one low beep (900 Hz, at most one every 3 s).
+  - Gear has a queue of its own between the radio tasks and `loop()`, so a crowd of it cannot push a Flock alert out.
+- `pair_status` fields `gear_axon` and `gear_motorola`: devices found since boot.
+- **ESP32-C5 (experimental): `[env:xiao_esp32c5]`**, a headless dual-band build for the Seeed XIAO ESP32-C5 that also hops the 5 GHz channels 36–48 and 149–165. Not compiled for the chip and not run on one; see [`docs/esp32-c5-plan.md`](docs/esp32-c5-plan.md) for what was checked instead, the bring-up steps and the plan for Bluetooth and a display.
+- `"protocol"` is `wifi_5ghz` and `"frequency"` the real centre frequency for frames received on a 5 GHz channel (dual-band boards only; the CYD always says `wifi_2_4ghz`).
+- Start-up line `[flockyou] firmware 1.6.0, bands: …`.
+
+### Notes
+- Motorola means Motorola Solutions and WatchGuard Video. Motorola Mobility (the Lenovo phone maker, about 150 address blocks) and the registrations of the old Motorola, Inc. are left out on purpose; so is Avigilon Alta (door readers). Axon holds exactly one address block.
+- For Motorola there is no field report behind the list: the entries say who owns the numbers, not which products send them. Expect to tune it.
+- BLE gear that changes its address counts as a new device after each change.
+- The BLE signatures only see what a device puts in its advertisement; the board still never connects to anything.
+- Nothing here changes the BLE scan timing (15 s on, 16 s off) or who may connect to the board.
+
 ## [v1.5.2] — 2026-12-27
 
 Bug-fix release after a full read-through of `main.cpp`. The pairing protocol is unchanged: BLE name, UUIDs, commands and every existing JSON field are as in v1.5.1; `pair_status` gains three fields. Checked against the FlockFree parser (v1.9.5 and the `cyd-test-build` branch).

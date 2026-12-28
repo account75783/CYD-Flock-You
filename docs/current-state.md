@@ -2,7 +2,7 @@
 
 Last updated: 2026-06-18 18:29 CDT
 
-> **Note (v1.5.2, 2026-12-27):** this page is a snapshot from the date above and has not been rewritten. Since then, in `main.cpp`: the channel hop covers channels 1–13 with `CHANNEL_DWELL_MS=750`, `RSSI_MIN` is `-100`, BLE scanning for Flock battery beacons was added (v1.3.0), the `wildcard_probe_ie_sig` method was added (v1.4.0), and BLE notifications carry up to MTU − 3 bytes instead of 20. See [`CHANGELOG.md`](../CHANGELOG.md) and [`deflock-pairing-protocol.md`](deflock-pairing-protocol.md) for the current behaviour.
+> **Note (v1.5.2, 2026-12-27):** this page is a snapshot from the date above and has not been rewritten. Since then, in `main.cpp`: the channel hop covers channels 1–13 with `CHANNEL_DWELL_MS=750` (250 since v1.6.0), `RSSI_MIN` is `-100`, BLE scanning for Flock battery beacons was added (v1.3.0), the `wildcard_probe_ie_sig` method was added (v1.4.0), and BLE notifications carry up to MTU − 3 bytes instead of 20. v1.6.0 added more BLE signatures, the separate `gear` class (Axon, Motorola Solutions) and an experimental ESP32-C5 build. See [`CHANGELOG.md`](../CHANGELOG.md) and [`deflock-pairing-protocol.md`](deflock-pairing-protocol.md) for the current behaviour.
 
 This note captures the working state of the CYD Flock-You firmware and its DeFlock Android companion path so the project can be resumed without reconstructing the whole field session.
 
