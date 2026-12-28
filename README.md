@@ -236,7 +236,8 @@ Screen rotation is handled by the physical boot button. There is no serial rotat
 | Service UUID | `6E400001-B5A3-F393-E0A9-E50E24DCCA9E` |
 | RX (write) UUID | `6E400002-B5A3-F393-E0A9-E50E24DCCA9E` |
 | TX (notify) UUID | `6E400003-B5A3-F393-E0A9-E50E24DCCA9E` |
-| Line format | Newline-delimited text |
+| Line format | Newline-delimited text, plain ASCII (names use JSON `\uXXXX` escapes) |
+| Notification size | Up to MTU − 3 bytes: 20 until the phone negotiates a larger MTU, at most 182. A line can span several notifications |
 | Protocol version | 1 |
 
 ### Detection Event Format
@@ -298,7 +299,8 @@ Target OUI list: 33 prefixes — see [`datasets/NitekryDPaul_wifi_ouis.md`](data
 ### BLE Scanning
 
 - BLE Flock scanning runs simultaneously with phone BLE UART — the ESP32 Bluedroid stack supports both peripheral and central roles at the same time
-- Near-continuous scanning: 15s scan duration / 16s interval (94% duty cycle) — optimized for USB power
+- Scans for 15 s, then pauses for 16 s (`CYD_BLE_FLOCK_SCAN_DURATION_MS` / `CYD_BLE_FLOCK_SCAN_INTERVAL_MS`; the pause is counted from the end of a scan), so BLE is listened to about half the time. During the pause the Wi-Fi sniffer has the radio to itself
+- A beacon in range is reported when it appears and then every 15 s while it is heard
 - Active scan with 99% radio duty cycle (`setInterval(100)`, `setWindow(99)`)
 - Detection signatures: Penguin-NNNNNNNNNN names, FS Ext Battery, 10-digit numeric names (with OUI cross-check), XUNTONG manufacturer ID 0x09C8
 - See [docs/marauder-comparison.md](docs/marauder-comparison.md) for the full analysis of what we adopted from the ESP32 Marauder and why

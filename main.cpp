@@ -27,6 +27,7 @@
 #define CYD_BOOT_BUTTON_PIN   0
 #define CYD_SD_CS_PIN         5
 #define CYD_LOG_FILE          "/flock.csv"
+#define CYD_FW_VERSION        "1.5.2"
 #define CYD_PROTOCOL_VERSION  1
 #define CYD_PAIR_NAME         "CYD-Flock-You"
 #define CYD_GPS_STALE_MS      10000
@@ -47,7 +48,23 @@ static uint16_t cydScreenH = CYD_TFT_H;
 #define CYD_BLE_SERVICE_UUID  "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
 #define CYD_BLE_RX_UUID       "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
 #define CYD_BLE_TX_UUID       "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
-#define CYD_BLE_CHUNK_BYTES   20
+
+// ── Phone link (BLE UART) transmit ───────────────────────────
+// A notification carries at most MTU-3 bytes; the stack cuts off anything
+// longer. Messages are split to fit the smallest MTU of the connected links:
+// 20 bytes until a phone negotiates more (FlockFree asks for 247, we answer
+// with our own 185, so its messages go out in pieces of up to 182 bytes).
+#define CYD_BLE_CHUNK_BYTES   20     // payload at the default MTU of 23
+#define CYD_BLE_CHUNK_MAX     244    // never build a bigger notification
+#define CYD_BLE_TX_GAP_MS     3      // pause between two pieces of a message
+// The stack DROPS a notification while its send queue for the link is full
+// (more than 20 packets). Wait and retry instead of losing the piece, but
+// never stall loop() for long on a link that has gone quiet.
+#define CYD_BLE_TX_RETRY_MS       5    // wait before offering a refused piece again
+#define CYD_BLE_TX_WAIT_MS        250  // total waiting one message may cost
+#define CYD_BLE_TX_WAIT_SHORT_MS  20   // same, after the link already timed out once
+#define CYD_BLE_TX_MUTE_MS        500  // after giving up: leave the link alone this long
+#define CYD_BLE_MAX_LINKS         4    // CONFIG_BT_ACL_CONNECTIONS of the Arduino core
 
 // ── BLE Flock Battery Detection ──────────────────────────────
 // Flock Safety cameras with external batteries use Bluetooth to relay
@@ -57,11 +74,25 @@ static uint16_t cydScreenH = CYD_TFT_H;
 //   - Device name: "FS Ext Battery"
 //   - Manufacturer Specific advertising data with Company ID 0x09C8 (XUNTONG)
 // Research: Ryan O'Horo (ryanohoro.com) + ESP32 Marauder (justcallmekoko)
-#define CYD_BLE_FLOCK_SCAN_INTERVAL_MS  16000   // scan every 16s (near-continuous)
-#define CYD_BLE_FLOCK_SCAN_DURATION_MS  15000   // scan for 15s (94% duty cycle, USB powered)
+// Scan rhythm: scan for DURATION, then pause for INTERVAL. The pause is
+// counted from the END of a scan (see cydBleFlockTick), so these values mean
+// 15 s scanning, 16 s not scanning: BLE is listened to about half the time.
+// Earlier comments and docs called this "every 16 s, 94% duty cycle"; the
+// code never did that. It is left as it behaves, because the pause is also
+// the time the one 2.4 GHz radio belongs to the Wi-Fi sniffer alone. To get
+// the near-continuous scan that was described, make the pause 1000, and
+// compare rx_frames in pair_status before and after on a real board.
+#define CYD_BLE_FLOCK_SCAN_INTERVAL_MS  16000   // pause after a scan
+#define CYD_BLE_FLOCK_SCAN_DURATION_MS  15000   // length of one scan
 #define CYD_BLE_FLOCK_RSSI_MIN          -100
 #define CYD_BLE_FLOCK_MAX_DETECTIONS    50
 #define XUNTONG_COMPANY_ID             0x09C8
+// The scan callback runs on the Bluetooth host task for every advertisement
+// it hears. It only queues matches; loop() does the reporting.
+#define CYD_BLE_FLOCK_QUEUE_SIZE        16
+// A beacon that stays in range is reported when it appears and then at most
+// this often (about one scan cycle, the pace reports had before).
+#define CYD_BLE_FLOCK_REPORT_MS         15000
 
 // RGB565 approximations of the FlockFree app palette.
 #define CYD_COLOR_BG          0x0004
@@ -129,6 +160,9 @@ static const size_t  fullHopChannelCount = sizeof(fullHopChannels) / sizeof(full
 #define HEARTBEAT_MS    30000
 #define RSSI_MIN        -100
 #define ALERT_COOLDOWN_MS 5000
+// loop() hands the alert queue at most this long per pass before it serves
+// the display, touch, serial and channel hop again.
+#define ALERT_DRAIN_BUDGET_MS 50
 
 // Audio cadence: two fast ascending beeps on a NEW MAC, then while any
 // target is still in range (seen within HB_DEVICE_ACTIVE_MS), two monotone
@@ -230,7 +264,7 @@ typedef struct {
   int8_t    rssi;
   uint8_t   channel;
   char      ssid[33];     // populated for SSID hits
-  char      frameKind[12];
+  char      frameKind[16];  // longest: "hidden_beacon"
 } AlertEntry;
 
 static volatile AlertEntry alertQueue[ALERT_QUEUE_SIZE];
@@ -261,7 +295,10 @@ static void IRAM_ATTR enqueueAlert(AlertType type, const uint8_t* mac, int8_t rs
   if (ssid)  { strncpy((char*)e->ssid,      ssid, 32); ((char*)e->ssid)[32] = '\0'; }
   else        { ((char*)e->ssid)[0] = '\0'; }
 
-  if (kind)  { strncpy((char*)e->frameKind, kind, 11); ((char*)e->frameKind)[11] = '\0'; }
+  if (kind)  {
+    strncpy((char*)e->frameKind, kind, sizeof(e->frameKind) - 1);
+    ((char*)e->frameKind)[sizeof(e->frameKind) - 1] = '\0';
+  }
   else        { ((char*)e->frameKind)[0] = '\0'; }
 
   alertHead = next;
@@ -278,7 +315,7 @@ static void IRAM_ATTR enqueueAlert(AlertType type, const uint8_t* mac, int8_t rs
 
 typedef struct {
   char     mac[18];
-  char     method[16];     // "oui_addr2" / "oui_addr1" / "hidden_ssid" / etc.
+  char     method[24];     // "oui_addr2" ... longest: "wildcard_probe_ie_sig"
   int8_t   rssi;
   uint8_t  channel;
   uint32_t firstSeen;      // millis() at first hit
@@ -304,6 +341,9 @@ static size_t   fullHopIndex = 0;
 static unsigned long lastHop = 0;
 static unsigned long lastHeartbeat = 0;
 static volatile bool sniffingStopped = false;
+// Set when the Wi-Fi driver refused to start in setup(): the board is then
+// deaf, and must say so instead of looking like a quiet neighbourhood.
+static bool fyWifiFailed = false;
 
 // Dedupe table (small circular, avoids single-slot eviction bug).
 // This is the *serial-rate-limit* dedup — it suppresses beep + emit within
@@ -316,8 +356,8 @@ static struct {
 } dedupeTable[DEDUPE_SLOTS];
 static size_t dedupeIdx = 0;
 
-// LED one-shot pulse timer
-static volatile unsigned long ledOffAt = 0;
+// LED one-shot pulse timer (loop task only)
+static unsigned long ledOffAt = 0;
 
 // Heartbeat audio state: last time any target was seen, last time the
 // heartbeat beep-pair was played. When nothing has been seen for
@@ -372,7 +412,7 @@ static uint8_t cydTftRotation = CYD_TFT_ROTATION;
 static unsigned long cydLastTouchMs = 0;
 static bool cydLastTouchDown = false;
 static char cydLastMac[18] = "";
-static char cydLastMethod[20] = "";
+static char cydLastMethod[24] = "";   // longest: "wildcard_probe_ie_sig"
 static int cydLastRssi = 0;
 static uint8_t cydLastChannel = 0;
 static uint16_t cydLastCount = 0;
@@ -386,11 +426,41 @@ static unsigned long cydLastPairAnnounce = 0;
 #define CYD_FLASH_DURATION_MS 10000
 static unsigned long cydFlashStartMs = 0;
 static bool cydFlashActive = false;
+// What is on the panel right now: 0 = not the overlay, 1 = overlay saying
+// WIFI, 2 = overlay saying BLE. The overlay is painted once, not every pass.
+static uint8_t cydFlashPainted = 0;
 
+// ── Phone link (BLE UART) ────────────────────────────────────
+// Threading: the Bluetooth host task runs the BLE callbacks, loop() runs
+// everything else. The two only meet in the small structures below that have
+// a portMUX next to them. The display, the SD card, the buzzer and all
+// serial/BLE output belong to loop() alone.
+static BLEServer* cydBleServer = nullptr;
 static BLECharacteristic* cydBleTx = nullptr;
 static bool cydBleReady = false;
-static volatile bool cydBleClientConnected = false;
-static volatile bool cydBleConnectionChanged = false;
+// loop()'s view of "is a phone connected", refreshed by cydBleLinkTick().
+static bool cydBleClientConnected = false;
+
+// Negotiated MTU per connected link, kept by the BLE callbacks.
+typedef struct {
+  bool     used;
+  uint16_t connId;
+  uint16_t mtu;
+} CydBleLink;
+static CydBleLink cydBleLinks[CYD_BLE_MAX_LINKS];
+static bool cydBleLinkUntracked = false;      // more links than slots: fall back to 20-byte pieces
+static bool cydBleAdvertisePending = false;   // a link ended: loop() must restart advertising
+static portMUX_TYPE cydBleLinkMux = portMUX_INITIALIZER_UNLOCKED;
+
+// Transmit state (loop task only).
+static int  cydBleTxStatus = -1;              // outcome of the last notify(), set by its callback
+static uint8_t cydBleTxServed = 0;            // links that took the piece in that notify()
+static bool cydBleTxLineOpen = false;         // last byte the stack accepted was not '\n'
+static bool cydBleTxBroken = false;           // a line was cut short: the phone holds half a line
+static bool cydBleTxMuted = false;            // gave up on a congested link, leaving it alone
+static bool cydBleTxDegraded = false;         // nothing accepted since the last give-up
+static unsigned long cydBleTxMuteUntil = 0;
+static uint32_t cydBleTxDrops = 0;            // messages that did not reach every link in full
 
 #define CYD_BLE_RX_QUEUE_SIZE 8
 #define CYD_BLE_RX_LINE_SIZE 180
@@ -399,13 +469,23 @@ static volatile uint8_t cydBleRxHead = 0;
 static volatile uint8_t cydBleRxTail = 0;
 static portMUX_TYPE cydBleRxMux = portMUX_INITIALIZER_UNLOCKED;
 
-// BLE Flock battery detection state
+// Collects received bytes into one command line.
+typedef struct {
+  char   buf[CYD_BLE_RX_LINE_SIZE];
+  size_t len;
+  bool   overflow;   // line too long: skip everything up to the next newline
+} CydLineReader;
+static CydLineReader cydBleRxLine;    // Bluetooth host task only
+static CydLineReader cydSerialLine;   // loop task only
+
+// BLE Flock battery detection state (loop task only)
 typedef struct {
   char     mac[18];
   char     name[32];
   int8_t   rssi;
   uint32_t firstSeen;
   uint32_t lastSeen;
+  uint32_t lastReport;     // millis() of the last JSON/CSV/flash for this beacon
   uint16_t count;
   bool     isXuntong;
 } BleFlockDetection;
@@ -415,7 +495,22 @@ static int bleFlockDetCount = 0;
 static unsigned long bleFlockLastScanMs = 0;
 static bool bleFlockScanning = false;
 static unsigned long bleFlockScanStartMs = 0;
+
+// Matches found by the scan callback, waiting for loop().
+typedef struct {
+  uint8_t mac[6];
+  char    name[32];
+  int8_t  rssi;
+  bool    isXuntong;
+} BleFlockHit;
+static BleFlockHit bleFlockQueue[CYD_BLE_FLOCK_QUEUE_SIZE];
+static uint8_t bleFlockQueueHead = 0;         // written by the scan callback
+static uint8_t bleFlockQueueTail = 0;         // read by loop()
+static uint32_t bleFlockQueueDrops = 0;
+static portMUX_TYPE bleFlockQueueMux = portMUX_INITIALIZER_UNLOCKED;
+
 static void cydBleWriteBytes(const uint8_t* data, size_t len);
+static uint32_t cydBleFlockQueueDropCount();
 static void cydSetDisplayRotation(uint8_t rotation, bool redraw);
 #endif
 static void emitDetectionJSON(const char* mac, const char* method,
@@ -439,7 +534,12 @@ typedef struct __attribute__((packed)) {
 // HELPERS
 // ============================================================
 
-// Dual-output: prints to both Serial (USB) and Serial1 (GPIO43)
+// Dual-output: prints to Serial (USB), Serial1 (GPIO43) and, on the CYD, to
+// the paired phone. Every message is exactly one line.
+//
+// These two functions share one static buffer and are NOT reentrant: call
+// them from the loop task only (setup() and loop()), never from the Wi-Fi or
+// Bluetooth callbacks.
 static char _dualBuf[1024];
 
 static void dualPrintf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -451,7 +551,10 @@ static void dualPrintf(const char* fmt, ...) {
   if (n > 0) {
     size_t written = (size_t)n;
     if (written >= sizeof(_dualBuf)) {
+      // Cut short. Keep the line ending, so that what is left of this line
+      // cannot run into the next one on the receiving side.
       written = sizeof(_dualBuf) - 1;
+      _dualBuf[written - 1] = '\n';
     }
     Serial.write(_dualBuf, written);
 #if MIRROR_SERIAL
@@ -469,8 +572,16 @@ static void dualPrintln(const char* str) {
   Serial1.println(str);
 #endif
 #if CYD_BUILD
-  cydBleWriteBytes((const uint8_t*)str, strlen(str));
-  cydBleWriteBytes((const uint8_t*)"\n", 1);
+  // One message for the text and its newline, like dualPrintf().
+  int n = snprintf(_dualBuf, sizeof(_dualBuf), "%s\n", str);
+  if (n > 0) {
+    size_t len = (size_t)n;
+    if (len >= sizeof(_dualBuf)) {
+      len = sizeof(_dualBuf) - 1;
+      _dualBuf[len - 1] = '\n';
+    }
+    cydBleWriteBytes((const uint8_t*)_dualBuf, len);
+  }
 #endif
 }
 
@@ -699,8 +810,8 @@ static const char* alertTypeToMethod(AlertType t) {
   }
 }
 
-// Returns index of entry (new or updated), or -1 if table is full.
-// Returns index, and sets *outChirpWorthy = true when the caller should fire
+// Returns the index of the entry (new or updated); never fails.
+// Sets *outChirpWorthy = true when the caller should fire
 // the ascending new-discovery chirp. Chirp-worthy means either (a) MAC is
 // brand new to this session, or (b) MAC is known but hasn't been seen in
 // REDISCOVER_MS — i.e. it left RF range and came back.
@@ -723,11 +834,22 @@ static int fyAddDetection(const char* mac, const char* method,
       return i;
     }
   }
-  if (fyDetCount >= MAX_DETECTIONS) {
-    if (outChirpWorthy) *outChirpWorthy = false;
-    return -1;
+  int slot;
+  if (fyDetCount < MAX_DETECTIONS) {
+    slot = fyDetCount++;
+  } else {
+    // Table full. Reuse the entry that has been silent the longest, so that a
+    // new device is still counted, chirped for and saved. (Turning new
+    // devices away here left a long drive without the new-device chirp once
+    // MAX_DETECTIONS different MACs had been seen.)
+    slot = 0;
+    uint32_t oldestAge = now - fyDet[0].lastSeen;
+    for (int i = 1; i < fyDetCount; i++) {
+      uint32_t age = now - fyDet[i].lastSeen;
+      if (age > oldestAge) { oldestAge = age; slot = i; }
+    }
   }
-  FYDetection& d = fyDet[fyDetCount];
+  FYDetection& d = fyDet[slot];
   strlcpy(d.mac,    mac,                       sizeof(d.mac));
   strlcpy(d.method, method ? method : "",      sizeof(d.method));
   d.rssi      = rssi;
@@ -737,32 +859,80 @@ static int fyAddDetection(const char* mac, const char* method,
   d.count     = 1;
   if (ssid && ssid[0]) strlcpy(d.ssid, ssid, sizeof(d.ssid));
   else                 d.ssid[0] = '\0';
-  fyDetCount++;
   fyDirty = true;
   if (outChirpWorthy) *outChirpWorthy = true;
-  return fyDetCount - 1;
+  return slot;
 }
 
 // ============================================================
-// JSON ESCAPE  — only needed for SSIDs (user-controlled bytes)
+// JSON ESCAPE  — for SSIDs and BLE names (bytes chosen by a stranger)
 // ============================================================
+//
+// The result is plain printable ASCII: quotes and backslashes are escaped,
+// everything else outside 0x20..0x7E becomes \uXXXX. That keeps three
+// promises to whatever reads our lines:
+//   - a name cannot end the string or the line early (no forged lines),
+//   - the output is valid JSON even when the name is not valid UTF-8
+//     (bad bytes turn into U+FFFD),
+//   - a character is never split across two BLE notifications, which the
+//     phone decodes one at a time.
+// Worst case is 6 output bytes per input byte, the same as before.
+
+// Decodes one UTF-8 sequence. Returns its length (1-4) and stores the code
+// point, or returns 0 when the bytes at s are not well-formed UTF-8.
+static size_t utf8Decode(const unsigned char* s, uint32_t* cp) {
+  unsigned char c = s[0];
+  size_t n;
+  uint32_t v, minimum;
+  if (c < 0x80)                { *cp = c; return 1; }
+  else if ((c & 0xE0) == 0xC0) { n = 2; v = c & 0x1F; minimum = 0x80; }
+  else if ((c & 0xF0) == 0xE0) { n = 3; v = c & 0x0F; minimum = 0x800; }
+  else if ((c & 0xF8) == 0xF0) { n = 4; v = c & 0x07; minimum = 0x10000; }
+  else return 0;
+  for (size_t i = 1; i < n; i++) {
+    unsigned char cc = s[i];           // the terminating NUL is no continuation byte
+    if ((cc & 0xC0) != 0x80) return 0;
+    v = (v << 6) | (cc & 0x3F);
+  }
+  if (v < minimum || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF)) return 0;
+  *cp = v;
+  return n;
+}
 
 static size_t jsonEscape(char* dst, size_t cap, const char* src) {
   size_t o = 0;
   if (cap == 0) return 0;
-  for (size_t i = 0; src[i]; i++) {
-    char c = src[i];
+  const unsigned char* s = (const unsigned char*)src;
+  while (*s) {
+    unsigned char c = *s;
     if (c == '"' || c == '\\') {
       if (o + 2 >= cap) break;
-      dst[o++] = '\\'; dst[o++] = c;
-    } else if ((unsigned char)c < 0x20) {
-      if (o + 6 >= cap) break;
-      int n = snprintf(dst + o, cap - o, "\\u%04x", (unsigned)(unsigned char)c);
+      dst[o++] = '\\'; dst[o++] = (char)c;
+      s++;
+    } else if (c >= 0x20 && c < 0x7F) {
+      if (o + 1 >= cap) break;
+      dst[o++] = (char)c;
+      s++;
+    } else {
+      uint32_t cp = c;                 // control character or DEL
+      size_t used = 1;
+      if (c >= 0x80) {
+        used = utf8Decode(s, &cp);
+        if (used == 0) { cp = 0xFFFD; used = 1; }   // not UTF-8: one U+FFFD per bad byte
+      }
+      int n;
+      if (cp >= 0x10000) {             // outside the BMP: JSON wants a surrogate pair
+        if (o + 12 >= cap) break;
+        uint32_t v = cp - 0x10000;
+        n = snprintf(dst + o, cap - o, "\\u%04x\\u%04x",
+                     (unsigned)(0xD800 + (v >> 10)), (unsigned)(0xDC00 + (v & 0x3FF)));
+      } else {
+        if (o + 6 >= cap) break;
+        n = snprintf(dst + o, cap - o, "\\u%04x", (unsigned)cp);
+      }
       if (n <= 0 || (size_t)n >= cap - o) break;
       o += (size_t)n;
-    } else {
-      if (o + 1 >= cap) break;
-      dst[o++] = c;
+      s += used;
     }
   }
   dst[o] = '\0';
@@ -905,6 +1075,11 @@ static void fySaveSession() {
   if (!fySpiffsReady) return;
   if (!fyDirty && fyDetCount == fyLastSaveCount) return;
 
+  // Time-stamp the attempt, not just the success. autosaveTick() runs on
+  // every pass of loop(); if a failed save did not count, a file system that
+  // stopped accepting writes would be retried a thousand times a second.
+  fyLastSaveAt = millis();
+
   size_t   payloadBytes = 0;
   uint32_t crc          = fyComputePayloadCRC(payloadBytes);
   int      savedCount   = fyDetCount;
@@ -1007,12 +1182,35 @@ static void cydSetGps(double lat, double lng, double accuracyM, double speedKmph
   cydGps.hdop = hdop;
   cydGps.lastFixMs = millis();
   if (unixTime > 0) {
-    cydGps.hasTime = true;
-    cydGps.unixTime = unixTime;
+    // Set the clock only from a timestamp that is newer than the one it was
+    // last set from, or more than five minutes older (the phone's own clock
+    // was corrected). FlockFree up to v1.9.5 repeats the last fix, with its
+    // old timestamp, every 5 s while the phone is parked; taking those at face
+    // value put the clock back each time, so it stood still.
+    bool newer = !cydGps.hasTime || unixTime > cydGps.unixTime;
+    bool corrected = cydGps.hasTime && unixTime < cydGps.unixTime &&
+                     (cydGps.unixTime - unixTime) > 300;
+    if (newer || corrected) {
+      cydGps.hasTime = true;
+      cydGps.unixTime = unixTime;
+      cydGps.lastTimeSyncMs = cydGps.lastFixMs;
+    }
     cydGps.utcOffsetMin = utcOffsetMin;
-    cydGps.lastTimeSyncMs = cydGps.lastFixMs;
   }
   strlcpy(cydGps.source, source ? source : "phone", sizeof(cydGps.source));
+}
+
+// The ,"gps":{...} part of a detection line; empty until a first fix arrives.
+// A fix that has gone stale is still reported (a deliberate choice since
+// v1.5.1): age_ms says how old it is, and the reader has to judge by that.
+static void cydFormatGpsSuffix(char* out, size_t cap) {
+  if (!out || cap == 0) return;
+  out[0] = '\0';
+  if (!cydGps.hasFix) return;
+  snprintf(out, cap,
+           ",\"gps\":{\"latitude\":%.6f,\"longitude\":%.6f,\"accuracy\":%.1f,\"age_ms\":%lu,\"source\":\"%s\"}",
+           cydGps.lat, cydGps.lng, cydGps.accuracyM,
+           (unsigned long)(millis() - cydGps.lastFixMs), cydGps.source);
 }
 
 static void cydFormatClock(char* out, size_t cap, unsigned long now) {
@@ -1047,9 +1245,16 @@ static void cydDrawMetricBox(int x, int y, int w, int h,
   tft.setTextSize(1);
   tft.setTextColor(CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
   tft.drawString(label, x + 8, y + 4);
+  // Values are drawn double size. One that would run past its box (the narrow
+  // portrait boxes cannot hold "FULL_HOP" or "BT+SCAN") drops to normal size.
+  int valueY = y + 16;
   tft.setTextSize(2);
+  if (tft.textWidth(value) > w - 12) {
+    tft.setTextSize(1);
+    valueY = y + 20;
+  }
   tft.setTextColor(valueColor, CYD_COLOR_SURFACE);
-  tft.drawString(value, x + 8, y + 16);
+  tft.drawString(value, x + 8, valueY);
 }
 
 static void cydDrawMetricNumberBox(int x, int y, int w, int h,
@@ -1110,9 +1315,12 @@ static void cydDrawDashboardFooter(unsigned long now) {
 }
 
 static void cydEmitPairStatus() {
+  // New fields go at the end of the object or next to their relatives; the
+  // apps pick fields by name and ignore the ones they do not know.
   dualPrintf(
       "{\"event\":\"pair_status\","
       "\"device\":\"%s\","
+      "\"fw\":\"%s\","
       "\"protocol_version\":%u,"
       "\"features\":[\"wifi_promisc\",\"phone_gps\",\"sd_csv\",\"tft_status\",\"ble_uart\"],"
       "\"ble_connected\":%s,"
@@ -1127,8 +1335,11 @@ static void cydEmitPairStatus() {
       "\"rx_mgmt\":%lu,"
       "\"rx_data\":%lu,"
       "\"queue_drops\":%lu,"
+      "\"ble_queue_drops\":%lu,"
+      "\"ble_tx_drops\":%lu,"
       "\"method_counts\":{\"oui_addr2\":%lu,\"oui_addr1\":%lu,\"oui_addr3\":%lu,\"ssid\":%lu,\"wildcard_probe\":%lu,\"hidden_ssid\":%lu,\"wildcard_probe_ie_sig\":%lu}}\n",
       CYD_PAIR_NAME,
+      CYD_FW_VERSION,
       (unsigned)CYD_PROTOCOL_VERSION,
       cydBleClientConnected ? "true" : "false",
       cydGpsFresh() ? "true" : "false",
@@ -1142,6 +1353,8 @@ static void cydEmitPairStatus() {
       (unsigned long)wifiRxMgmtFrames,
       (unsigned long)wifiRxDataFrames,
       (unsigned long)alertQueueDrops,
+      (unsigned long)cydBleFlockQueueDropCount(),
+      (unsigned long)cydBleTxDrops,
       (unsigned long)methodCounts[ALERT_OUI_ADDR2],
       (unsigned long)methodCounts[ALERT_OUI_ADDR1],
       (unsigned long)methodCounts[ALERT_OUI_ADDR3],
@@ -1247,27 +1460,38 @@ static void cydDrawUi(bool force = false) {
   // ── Full-screen Flock Found flash overlay ──────────────────
   if (cydFlashActive) {
     if (now - cydFlashStartMs < CYD_FLASH_DURATION_MS) {
-      tft.fillScreen(CYD_COLOR_DANGER);
-      tft.setTextSize(3);
-      tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_DANGER);
-      tft.setTextDatum(MC_DATUM);
-      tft.drawString("FLOCK FOUND", cydScreenW / 2, cydScreenH / 2 - 10);
-      // Show detection source (WiFi / BLE)
-      tft.setTextSize(2);
-      if (cydLastMethod[0]) {
-        const char* srcLabel = "WIFI";
-        if (strstr(cydLastMethod, "ble")) srcLabel = "BLE";
-        tft.drawString(srcLabel, cydScreenW / 2, cydScreenH / 2 + 20);
+      // loop() calls this on every pass. The overlay is a still picture, so
+      // paint it once: when it appears, when its WIFI/BLE label changes, or
+      // when a caller insists (rotation). Repainting 76,800 pixels on each
+      // pass made it flicker and held loop() up for about 30 ms a time.
+      const uint8_t wanted = strstr(cydLastMethod, "ble") ? 2 : 1;
+      if (force || cydFlashPainted != wanted) {
+        tft.fillScreen(CYD_COLOR_DANGER);
+        tft.setTextSize(3);
+        tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_DANGER);
+        tft.setTextDatum(MC_DATUM);
+        tft.drawString("FLOCK FOUND", cydScreenW / 2, cydScreenH / 2 - 10);
+        // Show detection source (WiFi / BLE)
+        tft.setTextSize(2);
+        if (cydLastMethod[0]) {
+          tft.drawString(wanted == 2 ? "BLE" : "WIFI", cydScreenW / 2, cydScreenH / 2 + 20);
+        }
+        tft.setTextSize(1);
+        tft.setTextColor(CYD_COLOR_MUTED, CYD_COLOR_DANGER);
+        tft.drawString("touch to dismiss", cydScreenW / 2, cydScreenH / 2 + 48);
+        tft.setTextDatum(TL_DATUM);  // restore default
+        cydFlashPainted = wanted;
       }
-      tft.setTextSize(1);
-      tft.setTextColor(CYD_COLOR_MUTED, CYD_COLOR_DANGER);
-      tft.drawString("touch to dismiss", cydScreenW / 2, cydScreenH / 2 + 48);
-      tft.setTextDatum(TL_DATUM);  // restore default
       return;  // skip normal UI while flash is showing
     } else {
       cydFlashActive = false;
       force = true;  // force full redraw of normal UI when flash ends
     }
+  }
+  if (cydFlashPainted) {
+    // The overlay is over (timed out or dismissed) but still on the panel.
+    cydFlashPainted = 0;
+    force = true;
   }
 
   if (!force && now - cydLastUiDraw < CYD_UI_REFRESH_MS) return;
@@ -1282,6 +1506,14 @@ static void cydDrawUi(bool force = false) {
   // No incremental clear: each panel/metric box fills its own background,
   // so clearing the whole content area every second causes visible flicker.
   bool recentHit = cydLastDetectionMs && now - cydLastDetectionMs < 15000;
+
+  // The big word on the SCAN screen.
+  const char* rfLabel = recentHit ? "HIT" : "SCAN";
+  uint16_t rfColor = recentHit ? CYD_COLOR_BLUE : CYD_COLOR_CYAN;
+  if (fyWifiFailed) {
+    rfLabel = "RF ERR";
+    rfColor = CYD_COLOR_DANGER;
+  }
 
   // BLE Flock scan status indicator for SCAN screen.
   // BLE Flock scanning runs simultaneously with phone BLE UART — the ESP32
@@ -1312,8 +1544,8 @@ static void cydDrawUi(bool force = false) {
         tft.setTextColor(CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
         tft.drawString("RF STATUS", 18, 50);
         tft.setTextSize(4);
-        tft.setTextColor(recentHit ? CYD_COLOR_BLUE : CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
-        tft.drawString(recentHit ? "HIT" : "SCAN", 18, 62);
+        tft.setTextColor(rfColor, CYD_COLOR_SURFACE);
+        tft.drawString(rfLabel, 18, 62);
         cydDrawFlockFreeMark(226, 48, 78, 42);
 
         cydDrawMetricNumberBox(8, 110, 72, 44, "CH", currentChannel, CYD_COLOR_TEXT);
@@ -1329,8 +1561,8 @@ static void cydDrawUi(bool force = false) {
         tft.setTextColor(CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
         tft.drawString("RF STATUS", 18, 50);
         tft.setTextSize(4);
-        tft.setTextColor(recentHit ? CYD_COLOR_BLUE : CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
-        tft.drawString(recentHit ? "HIT" : "SCAN", 18, 62);
+        tft.setTextColor(rfColor, CYD_COLOR_SURFACE);
+        tft.drawString(rfLabel, 18, 62);
 
         int pw = (cydScreenW - 24) / 2;  // ~108
         cydDrawMetricNumberBox(8, 110, pw, 44, "CH", currentChannel, CYD_COLOR_TEXT);
@@ -1571,7 +1803,7 @@ static void cydInitSd() {
 }
 
 static void cydLogDetectionCsv(const char* mac, const char* oui, const char* method,
-                               int8_t rssi, uint8_t ch, uint16_t count) {
+                               int8_t rssi, uint8_t ch, uint16_t freqMhz, uint16_t count) {
   if (!cydSdReady) return;
   File f = SD.open(CYD_LOG_FILE, FILE_APPEND);
   if (!f) {
@@ -1583,7 +1815,7 @@ static void cydLogDetectionCsv(const char* mac, const char* oui, const char* met
   long gpsAge = cydGps.hasFix ? (long)(now - cydGps.lastFixMs) : -1;
   f.printf("%lu,%s,%s,%s,%d,%u,%u,",
            now, mac, oui, method, (int)rssi, (unsigned)ch,
-           (unsigned)channelFreqMhz(ch));
+           (unsigned)freqMhz);
   if (cydGps.hasFix) {
     f.printf("%.6f,%.6f,%.1f,%ld,%.1f,%.1f,%u\n",
              cydGps.lat, cydGps.lng, cydGps.accuracyM, gpsAge,
@@ -1595,8 +1827,11 @@ static void cydLogDetectionCsv(const char* mac, const char* oui, const char* met
   cydCsvRows++;
 }
 
+// Everything the board itself does with a detection that is being reported:
+// remember it for the Last Detection screen, append one row to the CSV log
+// and raise the FLOCK FOUND overlay. Loop task only.
 static void cydRecordDetection(const char* mac, const char* oui, const char* method,
-                               int8_t rssi, uint8_t ch, uint16_t count) {
+                               int8_t rssi, uint8_t ch, uint16_t freqMhz, uint16_t count) {
   strlcpy(cydLastMac, mac, sizeof(cydLastMac));
   strlcpy(cydLastMethod, method, sizeof(cydLastMethod));
   cydLastRssi = rssi;
@@ -1608,10 +1843,12 @@ static void cydRecordDetection(const char* mac, const char* oui, const char* met
     cydLastLat = cydGps.lat;
     cydLastLng = cydGps.lng;
   }
-  cydLogDetectionCsv(mac, oui, method, rssi, ch, count);
+  cydLogDetectionCsv(mac, oui, method, rssi, ch, freqMhz, count);
+  // (Re)start the overlay. It is only painted if it is not already showing,
+  // so hits that follow each other closely just keep it up.
   cydFlashActive = true;
   cydFlashStartMs = millis();
-  cydDrawUi(true);
+  cydDrawUi(false);
 }
 
 static void cydEmitSimulatedDetection() {
@@ -1627,12 +1864,12 @@ static void cydEmitSimulatedDetection() {
 
   bool chirpWorthy = false;
   int idx = fyAddDetection(mac, method, rssi, channel, ssid, &chirpWorthy);
-  uint16_t count = (idx >= 0) ? fyDet[idx].count : 0;
+  uint16_t count = fyDet[idx].count;
   fyLastTargetSeen = millis();
 
   dualPrintf("[cyd] simulated detection mac=%s rssi=%d ch=%u\n",
              mac, (int)rssi, (unsigned)channel);
-  cydRecordDetection(mac, oui, method, rssi, channel, count);
+  cydRecordDetection(mac, oui, method, rssi, channel, channelFreqMhz(channel), count);
   emitDetectionJSON(mac, method, rssi, channel, ssid);
 
   if (chirpWorthy) {
@@ -1642,33 +1879,74 @@ static void cydEmitSimulatedDetection() {
   ledFlash(LED_FLASH_MS);
 }
 
-static void cydParseGpsCsv(char* line) {
-  char* save = nullptr;
-  strtok_r(line, ",", &save); // command
-  char* latTok = strtok_r(nullptr, ",", &save);
-  char* lonTok = strtok_r(nullptr, ",", &save);
-  if (!latTok || !lonTok) return;
+// Finite, and inside a range any real coordinate, speed or timestamp fits in.
+static bool cydIsFinite(double v) {
+  return v == v && v <= 1.0e300 && v >= -1.0e300;
+}
 
-  double lat = atof(latTok);
-  double lon = atof(lonTok);
-  double acc = 0;
-  double speed = 0;
-  double course = 0;
-  uint32_t sats = 0;
-  double hdop = 0;
+// Parses a decimal number that must fill the whole field. Rejects an empty
+// field, NaN/Inf and trailing junk ("45.1abc"), all of which atof() let pass.
+static bool cydParseNumber(const char* field, double* out) {
+  if (!field || !field[0]) return false;
+  char* end = nullptr;
+  double v = strtod(field, &end);
+  if (end == field || *end != '\0' || !cydIsFinite(v)) return false;
+  *out = v;
+  return true;
+}
 
-  char* tok = strtok_r(nullptr, ",", &save); if (tok) acc = atof(tok);
-  tok = strtok_r(nullptr, ",", &save); if (tok) speed = atof(tok);
-  tok = strtok_r(nullptr, ",", &save); if (tok) course = atof(tok);
-  tok = strtok_r(nullptr, ",", &save); if (tok) sats = (uint32_t)strtoul(tok, nullptr, 10);
-  tok = strtok_r(nullptr, ",", &save); if (tok) hdop = atof(tok);
-  tok = strtok_r(nullptr, ",", &save);
-  uint32_t unixTime = tok ? (uint32_t)strtoul(tok, nullptr, 10) : 0;
-  tok = strtok_r(nullptr, ",", &save);
-  int16_t utcOffsetMin = tok ? (int16_t)atoi(tok) : 0;
+// An optional field: `fallback` when it is missing or unreadable, and kept
+// inside [lo, hi] so that it always prints in a known number of characters.
+static double cydNumberOr(const char* field, double fallback, double lo, double hi) {
+  double v;
+  if (!cydParseNumber(field, &v)) return fallback;
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
 
-  cydSetGps(lat, lon, acc, speed, course, sats, hdop,
-            unixTime, utcOffsetMin, "phone");
+// Returns the next comma-separated field of a line (it may be empty) and
+// moves the cursor past it; nullptr once the line is used up.
+static char* cydNextField(char** cursor) {
+  char* start = *cursor;
+  if (!start) return nullptr;
+  char* comma = strchr(start, ',');
+  if (comma) {
+    *comma = '\0';
+    *cursor = comma + 1;
+  } else {
+    *cursor = nullptr;
+  }
+  return start;
+}
+
+// FYGPS,<lat>,<lon>[,<accuracy_m>,<speed_kmph>,<course_deg>,<sats>,<hdop>
+//                   [,<unix_time>,<utc_offset_min>]]
+//
+// Returns false, and changes nothing, unless latitude and longitude are real
+// coordinates. The position goes into the detection JSON, the CSV log and
+// onto the display, so text that is not a number must not become one: "nan"
+// used to be accepted and came back out as "latitude":nan, which is not JSON.
+static bool cydParseGpsCsv(char* line) {
+  char* cursor = line;
+  cydNextField(&cursor);  // "FYGPS"
+  double lat = 0;
+  double lon = 0;
+  if (!cydParseNumber(cydNextField(&cursor), &lat)) return false;
+  if (!cydParseNumber(cydNextField(&cursor), &lon)) return false;
+  if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) return false;
+
+  double acc    = cydNumberOr(cydNextField(&cursor), 0, 0, 99999.9);
+  double speed  = cydNumberOr(cydNextField(&cursor), 0, 0, 9999.9);
+  double course = cydNumberOr(cydNextField(&cursor), 0, 0, 360.0);
+  double sats   = cydNumberOr(cydNextField(&cursor), 0, 0, 255);
+  double hdop   = cydNumberOr(cydNextField(&cursor), 0, 0, 99.9);
+  double unixT  = cydNumberOr(cydNextField(&cursor), 0, 0, 4294967295.0);
+  double offset = cydNumberOr(cydNextField(&cursor), 0, -1440, 1440);
+
+  cydSetGps(lat, lon, acc, speed, course, (uint32_t)sats, hdop,
+            (uint32_t)unixT, (int16_t)offset, "phone");
+  return true;
 }
 
 static void cydParseNmeaLine(const char* line) {
@@ -1721,6 +1999,35 @@ static void cydHandleCommand(char* line) {
   }
 }
 
+// ── Command line assembly (serial and BLE) ───────────────────
+
+static void cydLineReset(CydLineReader* r) {
+  r->len = 0;
+  r->overflow = false;
+}
+
+// Feeds one received byte. Returns true when r->buf holds a complete,
+// NUL-terminated line. A line that does not fit is dropped as a whole, up to
+// and including its newline: its tail must not be taken for a command of its
+// own (a 186-character line that ended in "FYSIM" used to run FYSIM).
+static bool cydLineFeed(CydLineReader* r, char c) {
+  if (c == '\r') return false;
+  if (c == '\n') {
+    bool complete = !r->overflow && r->len > 0;
+    r->buf[r->len] = '\0';
+    cydLineReset(r);
+    return complete;
+  }
+  if (r->overflow) return false;
+  if (r->len + 1 < sizeof(r->buf)) {
+    r->buf[r->len++] = c;
+  } else {
+    r->overflow = true;
+    r->len = 0;
+  }
+  return false;
+}
+
 static bool cydBleEnqueueLine(const char* line) {
   if (!line || !line[0]) return true;
 
@@ -1757,53 +2064,214 @@ static void cydBleDrainCommands() {
   }
 }
 
+// ── Link bookkeeping (Bluetooth host task) ───────────────────
+
+static void cydBleLinkSet(uint16_t connId, uint16_t mtu) {
+  portENTER_CRITICAL(&cydBleLinkMux);
+  int slot = -1;
+  for (int i = 0; i < CYD_BLE_MAX_LINKS; i++) {
+    if (cydBleLinks[i].used && cydBleLinks[i].connId == connId) {
+      slot = i;
+      break;
+    }
+    if (!cydBleLinks[i].used && slot < 0) slot = i;
+  }
+  if (slot >= 0) {
+    cydBleLinks[slot].used = true;
+    cydBleLinks[slot].connId = connId;
+    cydBleLinks[slot].mtu = mtu;
+  } else {
+    cydBleLinkUntracked = true;
+  }
+  portEXIT_CRITICAL(&cydBleLinkMux);
+}
+
+static void cydBleLinkForget(uint16_t connId) {
+  portENTER_CRITICAL(&cydBleLinkMux);
+  for (int i = 0; i < CYD_BLE_MAX_LINKS; i++) {
+    if (cydBleLinks[i].used && cydBleLinks[i].connId == connId) cydBleLinks[i].used = false;
+  }
+  // A central that leaves makes the board connectable again. loop() restarts
+  // advertising: BLEAdvertising::start() is not safe to run on two tasks at
+  // once, and loop() also calls it after every scan.
+  cydBleAdvertisePending = true;
+  portEXIT_CRITICAL(&cydBleLinkMux);
+}
+
+// These run on the Bluetooth host task. They only keep the per-link notes
+// up to date; whether a phone is connected at all is read from the server in
+// cydBleLinkTick(), which stays right when a second central comes and goes
+// or when the stack reports a disconnect for a link that never got going.
 class CydBleServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer* server) override {
+ public:
+  // The library calls both forms of each event; the ones that carry the
+  // connection id do the work.
+  void onConnect(BLEServer* server) override { (void)server; }
+  void onDisconnect(BLEServer* server) override { (void)server; }
+
+  void onConnect(BLEServer* server, esp_ble_gatts_cb_param_t* param) override {
     (void)server;
-    cydBleClientConnected = true;
-    cydBleConnectionChanged = true;
+    cydBleLinkSet(param->connect.conn_id, 23);   // every link starts at the default MTU
+    cydLineReset(&cydBleRxLine);                  // half a line from an earlier link is not this one's
   }
 
-  void onDisconnect(BLEServer* server) override {
-    cydBleClientConnected = false;
-    cydBleConnectionChanged = true;
-    server->getAdvertising()->start();
+  void onDisconnect(BLEServer* server, esp_ble_gatts_cb_param_t* param) override {
+    (void)server;
+    cydBleLinkForget(param->disconnect.conn_id);
+    cydLineReset(&cydBleRxLine);
+  }
+
+  void onMtuChanged(BLEServer* server, esp_ble_gatts_cb_param_t* param) override {
+    (void)server;
+    cydBleLinkSet(param->mtu.conn_id, param->mtu.mtu);
   }
 };
 
 class CydBleRxCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* characteristic) override {
     std::string value = characteristic->getValue();
-    static char line[CYD_BLE_RX_LINE_SIZE];
-    static size_t len = 0;
-
     for (size_t i = 0; i < value.length(); i++) {
-      char c = value[i];
-      if (c == '\r') continue;
-      if (c == '\n') {
-        line[len] = '\0';
-        cydBleEnqueueLine(line);
-        len = 0;
-      } else if (len + 1 < sizeof(line)) {
-        line[len++] = c;
-      } else {
-        len = 0;
+      if (cydLineFeed(&cydBleRxLine, value[i])) {
+        cydBleEnqueueLine(cydBleRxLine.buf);
       }
     }
   }
 };
 
+// notify() reports through this whether the stack took the packet: once per
+// link it served, and once more for the link it stopped at. It is called
+// from inside notify(), so on the loop task.
+class CydBleTxCallbacks : public BLECharacteristicCallbacks {
+  void onStatus(BLECharacteristic* characteristic, Status s, uint32_t code) override {
+    (void)characteristic;
+    (void)code;
+    cydBleTxStatus = (int)s;
+    if (s == SUCCESS_NOTIFY && cydBleTxServed < 0xFF) cydBleTxServed++;
+  }
+};
+
+// ── Transmit to the phone (loop task) ────────────────────────
+
+// Largest piece every connected link can take in one notification.
+static size_t cydBleTxChunkBytes() {
+  size_t chunk = CYD_BLE_CHUNK_MAX;
+  bool any = false;
+  portENTER_CRITICAL(&cydBleLinkMux);
+  for (int i = 0; i < CYD_BLE_MAX_LINKS; i++) {
+    if (!cydBleLinks[i].used) continue;
+    any = true;
+    size_t payload = cydBleLinks[i].mtu > 23 ? (size_t)(cydBleLinks[i].mtu - 3)
+                                             : (size_t)CYD_BLE_CHUNK_BYTES;
+    if (payload < chunk) chunk = payload;
+  }
+  bool untracked = cydBleLinkUntracked;
+  portEXIT_CRITICAL(&cydBleLinkMux);
+  return (any && !untracked) ? chunk : (size_t)CYD_BLE_CHUNK_BYTES;
+}
+
+static void cydBleTxReset() {
+  cydBleTxLineOpen = false;
+  cydBleTxBroken = false;
+  cydBleTxMuted = false;
+  cydBleTxDegraded = false;
+}
+
+// Hands one piece to the stack. While the stack refuses it because the
+// link's send queue is full, waits and offers it again, for at most *waitLeft
+// milliseconds in total.
+//
+// With more than one central connected, notify() serves the links in the
+// order of their connection ids and stops at the first one that refuses. A
+// piece that nobody has yet can be offered again. A piece that an earlier
+// link already took cannot (that link would get it twice), so it counts as
+// sent and the link that missed it is left with a damaged line. The library
+// has no call that sends to one link only, so that much remains: a second
+// central whose own link is congested can receive damaged lines.
+//
+// Returns  1 = every link took it,
+//          2 = the first link(s) took it, a later one did not,
+//          0 = no link took it in the time allowed (congested),
+//         -1 = nobody is listening.
+static int cydBleNotifyPiece(const uint8_t* data, size_t len, uint16_t* waitLeft) {
+  for (;;) {
+    cydBleTxStatus = -1;
+    cydBleTxServed = 0;
+    cydBleTx->setValue((uint8_t*)data, len);
+    cydBleTx->notify();
+    if (cydBleTxStatus == (int)BLECharacteristicCallbacks::SUCCESS_NOTIFY) return 1;
+    if (cydBleTxStatus != (int)BLECharacteristicCallbacks::ERROR_GATT) return -1;
+    if (cydBleTxServed > 0) return 2;
+    if (*waitLeft < CYD_BLE_TX_RETRY_MS) return 0;
+    *waitLeft -= CYD_BLE_TX_RETRY_MS;
+    delay(CYD_BLE_TX_RETRY_MS);
+  }
+}
+
+// Sends one message (one line) to the phone as BLE notifications.
+//
+// Bluedroid does not queue a notification while the link is congested, it
+// refuses it, and BLECharacteristic::notify() only reports that through its
+// status callback. Sending the next piece regardless (as this function used
+// to) delivers a line with a hole in it. So: wait and retry, and if the link
+// stays congested, stop, remember that the phone is holding half a line, and
+// end that line before anything else is sent.
 static void cydBleWriteBytes(const uint8_t* data, size_t len) {
   if (!cydBleReady || !cydBleClientConnected || !cydBleTx || !data || len == 0) {
     return;
   }
 
-  for (size_t offset = 0; offset < len; offset += CYD_BLE_CHUNK_BYTES) {
+  unsigned long now = millis();
+  if (cydBleTxMuted) {
+    if ((long)(now - cydBleTxMuteUntil) < 0) {
+      cydBleTxDrops++;
+      return;
+    }
+    cydBleTxMuted = false;
+  }
+
+  const size_t chunkMax = cydBleTxChunkBytes();
+  uint16_t waitLeft = cydBleTxDegraded ? CYD_BLE_TX_WAIT_SHORT_MS : CYD_BLE_TX_WAIT_MS;
+  bool holes = false;        // a link other than the first missed a piece
+
+  int sent = 1;
+  if (cydBleTxBroken) {
+    static const uint8_t newline = '\n';
+    sent = cydBleNotifyPiece(&newline, 1, &waitLeft);
+    if (sent == 2) { holes = true; sent = 1; }
+    if (sent == 1) {
+      cydBleTxBroken = false;
+      cydBleTxLineOpen = false;
+      cydBleTxDegraded = false;
+    }
+  }
+
+  size_t offset = 0;
+  while (sent == 1 && offset < len) {
     size_t chunk = len - offset;
-    if (chunk > CYD_BLE_CHUNK_BYTES) chunk = CYD_BLE_CHUNK_BYTES;
-    cydBleTx->setValue((uint8_t*)data + offset, chunk);
-    cydBleTx->notify();
-    delay(3);
+    if (chunk > chunkMax) chunk = chunkMax;
+    sent = cydBleNotifyPiece(data + offset, chunk, &waitLeft);
+    if (sent == 2) { holes = true; sent = 1; }
+    if (sent != 1) break;
+    offset += chunk;
+    cydBleTxLineOpen = data[offset - 1] != '\n';
+    cydBleTxDegraded = false;
+    if (offset < len) delay(CYD_BLE_TX_GAP_MS);
+  }
+
+  // A link that missed a piece holds a damaged line. A newline ahead of the
+  // next message keeps that line from running into it; the links that got
+  // everything see an empty line, which means nothing.
+  if (holes) cydBleTxBroken = true;
+  if (holes || sent == 0) cydBleTxDrops++;
+  if (sent == 1) return;
+
+  // Stopped part way. If part of a line went out, the phone must get a
+  // newline before the next message.
+  if (cydBleTxLineOpen) cydBleTxBroken = true;
+  if (sent == 0) {
+    cydBleTxDegraded = true;
+    cydBleTxMuted = true;
+    cydBleTxMuteUntil = millis() + CYD_BLE_TX_MUTE_MS;
   }
 }
 
@@ -1811,14 +2279,15 @@ static void cydBleInit() {
   BLEDevice::init(CYD_PAIR_NAME);
   BLEDevice::setMTU(185);
 
-  BLEServer* server = BLEDevice::createServer();
-  server->setCallbacks(new CydBleServerCallbacks());
+  cydBleServer = BLEDevice::createServer();
+  cydBleServer->setCallbacks(new CydBleServerCallbacks());
 
-  BLEService* service = server->createService(CYD_BLE_SERVICE_UUID);
+  BLEService* service = cydBleServer->createService(CYD_BLE_SERVICE_UUID);
   cydBleTx = service->createCharacteristic(
       CYD_BLE_TX_UUID,
       BLECharacteristic::PROPERTY_NOTIFY);
   cydBleTx->addDescriptor(new BLE2902());
+  cydBleTx->setCallbacks(new CydBleTxCallbacks());
 
   BLECharacteristic* rx = service->createCharacteristic(
       CYD_BLE_RX_UUID,
@@ -1834,21 +2303,37 @@ static void cydBleInit() {
   cydBleReady = true;
 }
 
-static void cydSerialTick() {
-  static char line[180];
-  static size_t len = 0;
+// Keeps loop()'s picture of the phone link current. Called on every pass.
+static void cydBleLinkTick() {
+  if (!cydBleReady || !cydBleServer) return;
 
+  portENTER_CRITICAL(&cydBleLinkMux);
+  bool advertise = cydBleAdvertisePending;
+  cydBleAdvertisePending = false;
+  portEXIT_CRITICAL(&cydBleLinkMux);
+  if (advertise) BLEDevice::getAdvertising()->start();
+
+  // The server's own count is the one source of truth. It only drops for a
+  // link that really existed, and only reaches zero when the last one is gone.
+  bool connected = cydBleServer->getConnectedCount() > 0;
+  if (connected == cydBleClientConnected) return;
+
+  cydBleClientConnected = connected;
+  if (!connected) {
+    cydBleTxReset();
+    portENTER_CRITICAL(&cydBleLinkMux);
+    for (int i = 0; i < CYD_BLE_MAX_LINKS; i++) cydBleLinks[i].used = false;
+    cydBleLinkUntracked = false;
+    portEXIT_CRITICAL(&cydBleLinkMux);
+  }
+  cydDrawUi(true);
+  cydEmitPairStatus();
+}
+
+static void cydSerialTick() {
   while (Serial.available() > 0) {
-    char c = (char)Serial.read();
-    if (c == '\r') continue;
-    if (c == '\n') {
-      line[len] = '\0';
-      cydHandleCommand(line);
-      len = 0;
-    } else if (len + 1 < sizeof(line)) {
-      line[len++] = c;
-    } else {
-      len = 0;
+    if (cydLineFeed(&cydSerialLine, (char)Serial.read())) {
+      cydHandleCommand(cydSerialLine.buf);
     }
   }
 
@@ -1862,14 +2347,61 @@ static void cydSerialTick() {
 // ============================================================
 // BLE FLOCK BATTERY DETECTION
 // ============================================================
+//
+// Same split as the Wi-Fi sniffer: the scan callback (Bluetooth host task,
+// once per advertisement heard) only recognises a Flock signature and puts
+// the match in a small queue. loop() takes it from there. The callback used
+// to draw on the TFT, write to the SD card, print, send BLE notifications
+// and beep by itself, at the same time as loop() did on the other core.
+
+// Bluetooth host task.
+static void cydBleFlockEnqueue(const uint8_t* mac, const char* name, int rssi, bool isXuntong) {
+  portENTER_CRITICAL(&bleFlockQueueMux);
+  uint8_t next = (uint8_t)((bleFlockQueueHead + 1) % CYD_BLE_FLOCK_QUEUE_SIZE);
+  if (next == bleFlockQueueTail) {
+    bleFlockQueueDrops++;                 // loop() is behind
+  } else {
+    BleFlockHit& hit = bleFlockQueue[bleFlockQueueHead];
+    memcpy(hit.mac, mac, sizeof(hit.mac));
+    strlcpy(hit.name, name ? name : "", sizeof(hit.name));
+    hit.rssi = (int8_t)(rssi < -128 ? -128 : (rssi > 127 ? 127 : rssi));
+    hit.isXuntong = isXuntong;
+    bleFlockQueueHead = next;
+  }
+  portEXIT_CRITICAL(&bleFlockQueueMux);
+}
+
+static bool cydBleFlockDequeue(BleFlockHit* out) {
+  portENTER_CRITICAL(&bleFlockQueueMux);
+  bool have = bleFlockQueueHead != bleFlockQueueTail;
+  if (have) {
+    *out = bleFlockQueue[bleFlockQueueTail];
+    bleFlockQueueTail = (uint8_t)((bleFlockQueueTail + 1) % CYD_BLE_FLOCK_QUEUE_SIZE);
+  }
+  portEXIT_CRITICAL(&bleFlockQueueMux);
+  return have;
+}
+
+static uint32_t cydBleFlockQueueDropCount() {
+  portENTER_CRITICAL(&bleFlockQueueMux);
+  uint32_t drops = bleFlockQueueDrops;
+  portEXIT_CRITICAL(&bleFlockQueueMux);
+  return drops;
+}
 
 class BleFlockAdvertisedCallbacks : public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice advertisedDevice) override {
     int rssi = advertisedDevice.getRSSI();
     if (rssi < CYD_BLE_FLOCK_RSSI_MIN) return;
 
+    // getAddress() returns a temporary. Keep our own copy of the bytes: a
+    // pointer into that temporary (getAddress().getNative()) dangles as soon
+    // as the statement ends.
+    BLEAddress address = advertisedDevice.getAddress();
+    uint8_t mac[6];
+    memcpy(mac, *address.getNative(), sizeof(mac));
+
     std::string name = advertisedDevice.getName();
-    std::string addr = advertisedDevice.getAddress().toString();
     bool isFlock = false;
     bool isXuntong = false;
 
@@ -1896,19 +2428,17 @@ class BleFlockAdvertisedCallbacks : public BLEAdvertisedDeviceCallbacks {
           if (name[i] < '0' || name[i] > '9') { allDigits = false; break; }
         }
         if (allDigits) {
-          // OUI cross-check: use Bluedroid's getNative() which returns esp_bd_addr_t*
-          esp_bd_addr_t* macNative = advertisedDevice.getAddress().getNative();
           bool ouiMatch = false;
           for (size_t i = 0; i < OUI_COUNT; i++) {
-            if ((*macNative)[0] == oui_bytes[i][0] &&
-                (*macNative)[1] == oui_bytes[i][1] &&
-                (*macNative)[2] == oui_bytes[i][2]) { ouiMatch = true; break; }
+            if (mac[0] == oui_bytes[i][0] &&
+                mac[1] == oui_bytes[i][1] &&
+                mac[2] == oui_bytes[i][2]) { ouiMatch = true; break; }
           }
           // Also check LAA prefixes
           for (size_t i = 0; i < OUI_LAA_COUNT; i++) {
-            if ((*macNative)[0] == oui_laa_bytes[i][0] &&
-                (*macNative)[1] == oui_laa_bytes[i][1] &&
-                (*macNative)[2] == oui_laa_bytes[i][2]) { ouiMatch = true; break; }
+            if (mac[0] == oui_laa_bytes[i][0] &&
+                mac[1] == oui_laa_bytes[i][1] &&
+                mac[2] == oui_laa_bytes[i][2]) { ouiMatch = true; break; }
           }
           if (ouiMatch) isFlock = true;
         }
@@ -1929,65 +2459,78 @@ class BleFlockAdvertisedCallbacks : public BLEAdvertisedDeviceCallbacks {
 
     if (!isFlock) return;
 
-    // Match found — store it
+    cydBleFlockEnqueue(mac, name.c_str(), rssi, isXuntong);
+  }
+};
+
+// Finds the table entry for a beacon, or makes one. When the table is full
+// the entry that has been silent the longest is reused.
+static BleFlockDetection* cydBleFlockFind(const char* macStr, uint32_t now, bool* outIsNew) {
+  for (int i = 0; i < bleFlockDetCount; i++) {
+    if (strcasecmp(bleFlockDetections[i].mac, macStr) == 0) {
+      *outIsNew = false;
+      return &bleFlockDetections[i];
+    }
+  }
+  int slot;
+  if (bleFlockDetCount < CYD_BLE_FLOCK_MAX_DETECTIONS) {
+    slot = bleFlockDetCount++;
+  } else {
+    slot = 0;
+    uint32_t oldestAge = now - bleFlockDetections[0].lastSeen;
+    for (int i = 1; i < bleFlockDetCount; i++) {
+      uint32_t age = now - bleFlockDetections[i].lastSeen;
+      if (age > oldestAge) { oldestAge = age; slot = i; }
+    }
+  }
+  BleFlockDetection& d = bleFlockDetections[slot];
+  memset(&d, 0, sizeof(d));
+  strlcpy(d.mac, macStr, sizeof(d.mac));
+  d.firstSeen = now;
+  d.lastSeen = now;
+  d.lastReport = now;
+  d.count = 1;
+  *outIsNew = true;
+  return &d;
+}
+
+// Takes the matches the scan callback queued and reports them. Loop task.
+static void cydBleFlockDrain() {
+  BleFlockHit hit;
+  while (cydBleFlockDequeue(&hit)) {
     char macStr[18];
-    strncpy(macStr, addr.c_str(), sizeof(macStr) - 1);
-    macStr[sizeof(macStr) - 1] = '\0';
-    for (char* p = macStr; *p; p++) *p = tolower((unsigned char)*p);
+    macToStr(hit.mac, macStr, sizeof(macStr));
+    uint32_t now = millis();
 
-    char nameStr[32];
-    strncpy(nameStr, name.c_str(), sizeof(nameStr) - 1);
-    nameStr[sizeof(nameStr) - 1] = '\0';
+    bool isNew = false;
+    BleFlockDetection* d = cydBleFlockFind(macStr, now, &isNew);
+    // New beacon, or one that is back after REDISCOVER_MS of silence.
+    bool chirpWorthy = isNew || (now - d->lastSeen) > REDISCOVER_MS;
+    if (!isNew && d->count < 0xFFFF) d->count++;
+    d->lastSeen = now;
+    d->rssi = hit.rssi;
+    if (hit.name[0]) strlcpy(d->name, hit.name, sizeof(d->name));
+    if (hit.isXuntong) d->isXuntong = true;
 
-    bool isNew = true;
-    bool chirpWorthy = true;
-    uint16_t hitCount = 1;
-    for (int i = 0; i < bleFlockDetCount; i++) {
-      if (strcasecmp(bleFlockDetections[i].mac, macStr) == 0) {
-        bool rediscover = (millis() - bleFlockDetections[i].lastSeen) > REDISCOVER_MS;
-        bleFlockDetections[i].lastSeen = millis();
-        bleFlockDetections[i].rssi = (int8_t)rssi;
-        if (bleFlockDetections[i].count < 0xFFFF) bleFlockDetections[i].count++;
-        hitCount = bleFlockDetections[i].count;
-        isNew = false;
-        chirpWorthy = rediscover;
-        break;
-      }
-    }
-    if (isNew && bleFlockDetCount < CYD_BLE_FLOCK_MAX_DETECTIONS) {
-      BleFlockDetection& d = bleFlockDetections[bleFlockDetCount];
-      strncpy(d.mac, macStr, sizeof(d.mac) - 1);
-      d.mac[sizeof(d.mac) - 1] = '\0';
-      strncpy(d.name, nameStr, sizeof(d.name) - 1);
-      d.name[sizeof(d.name) - 1] = '\0';
-      d.rssi = (int8_t)rssi;
-      d.firstSeen = millis();
-      d.lastSeen = millis();
-      d.count = 1;
-      d.isXuntong = isXuntong;
-      hitCount = d.count;
-      bleFlockDetCount++;
-    }
+    // Every advertisement keeps the heartbeat beep going, like every Wi-Fi
+    // frame does, whether or not it is reported.
+    fyLastTargetSeen = now;
 
-    // Emit JSON detection
-    char oui[9] = "";
-    if (strlen(macStr) >= 8) { strncpy(oui, macStr, 8); oui[8] = '\0'; }
+    // A beacon in range is heard several times a second. Report it when it
+    // turns up, then at most every CYD_BLE_FLOCK_REPORT_MS.
+    if (!chirpWorthy && (now - d->lastReport) < CYD_BLE_FLOCK_REPORT_MS) continue;
+    d->lastReport = now;
 
-#if CYD_BUILD
-    // Record detection for CYD display (triggers red flash screen)
-    cydRecordDetection(macStr, oui, "ble_flock_battery", (int8_t)rssi, 0, hitCount);
-#endif
+    char oui[9];
+    strlcpy(oui, macStr, sizeof(oui));     // "xx:xx:xx"
 
-    char bleGpsSuffix[180] = "";
-    if (cydGps.hasFix) {
-      snprintf(bleGpsSuffix, sizeof(bleGpsSuffix),
-               ",\"gps\":{\"latitude\":%.6f,\"longitude\":%.6f,\"accuracy\":%.1f,\"age_ms\":%lu,\"source\":\"%s\"}",
-               cydGps.lat, cydGps.lng, cydGps.accuracyM,
-               (unsigned long)(millis() - cydGps.lastFixMs), cydGps.source);
-    }
+    // Display, one CSV row and the FLOCK FOUND overlay.
+    cydRecordDetection(macStr, oui, "ble_battery", d->rssi, 0, 2400, d->count);
 
-    char nameEsc[sizeof(nameStr) * 6 + 1];
-    jsonEscape(nameEsc, sizeof(nameEsc), nameStr);
+    char gpsSuffix[180];
+    cydFormatGpsSuffix(gpsSuffix, sizeof(gpsSuffix));
+    char nameEsc[sizeof(d->name) * 6 + 1];
+    jsonEscape(nameEsc, sizeof(nameEsc), d->name);
 
     dualPrintf(
         "{\"event\":\"detection\","
@@ -2002,46 +2545,7 @@ class BleFlockAdvertisedCallbacks : public BLEAdvertisedDeviceCallbacks {
         "\"ssid\":\"\""
         "%s"
         "}\n",
-        macStr, oui, nameEsc, rssi, bleGpsSuffix);
-
-    // Log to SD card
-    if (cydSdReady) {
-      File f = SD.open(CYD_LOG_FILE, FILE_APPEND);
-      if (f) {
-        unsigned long now = millis();
-        long gpsAge = cydGps.hasFix ? (long)(now - cydGps.lastFixMs) : -1;
-        f.printf("%lu,%s,%s,ble_battery,%d,0,2400,", now, macStr, oui, rssi);
-        if (cydGps.hasFix) {
-          f.printf("%.6f,%.6f,%.1f,%ld,%.1f,%.1f,%u\n",
-                   cydGps.lat, cydGps.lng, cydGps.accuracyM, gpsAge,
-                   cydGps.speedKmph, cydGps.courseDeg, (unsigned)hitCount);
-        } else {
-          f.printf(",,,,,,%u\n", (unsigned)hitCount);
-        }
-        f.close();
-        cydCsvRows++;
-      }
-    }
-
-    // Update display
-    strlcpy(cydLastMac, macStr, sizeof(cydLastMac));
-    strlcpy(cydLastMethod, "ble_battery", sizeof(cydLastMethod));
-    cydLastRssi = rssi;
-    cydLastChannel = 0;
-    cydLastCount = hitCount;
-    cydLastDetectionMs = millis();
-    cydLastLocationValid = cydGpsFresh();
-    if (cydLastLocationValid) {
-      cydLastLat = cydGps.lat;
-      cydLastLng = cydGps.lng;
-    }
-
-    fyLastTargetSeen = millis();
-
-    // Trigger full-screen Flock Found flash
-    cydFlashActive = true;
-    cydFlashStartMs = millis();
-    cydDrawUi(true);
+        macStr, oui, nameEsc, (int)d->rssi, gpsSuffix);
 
     if (chirpWorthy) {
       newDetectChirp();
@@ -2049,10 +2553,12 @@ class BleFlockAdvertisedCallbacks : public BLEAdvertisedDeviceCallbacks {
     }
     ledFlash(LED_FLASH_MS);
 
-    dualPrintf("[flockyou] BLE Flock detected: %s name=\"%s\" rssi=%d xuntong=%d\n",
-               macStr, nameStr, rssi, isXuntong ? 1 : 0);
+    // The name is printed escaped here too: it is whatever the advertiser
+    // chose, and a newline in it must not start a line of its own.
+    dualPrintf("[flockyou] BLE Flock detected: %s name=\"%s\" rssi=%d xuntong=%d count=%u\n",
+               macStr, nameEsc, (int)d->rssi, d->isXuntong ? 1 : 0, (unsigned)d->count);
   }
-};
+}
 
 static BLEScan* bleFlockScan = nullptr;
 
@@ -2060,13 +2566,23 @@ static void cydBleFlockStartScan() {
   if (bleFlockScanning) return;
   bleFlockScan = BLEDevice::getScan();
   static BleFlockAdvertisedCallbacks callbacks;
-  bleFlockScan->setAdvertisedDeviceCallbacks(&callbacks, false);
+  // wantDuplicates = true: call us for every advertisement and keep nothing.
+  // With false the library stores an object for every device it hears until
+  // the next scan starts (hundreds on a busy street, from a heap that also
+  // feeds Wi-Fi and Bluedroid) and puts the Bluetooth task to sleep for a
+  // millisecond on every repeat. Rate limiting is done in cydBleFlockDrain().
+  bleFlockScan->setAdvertisedDeviceCallbacks(&callbacks, true);
   bleFlockScan->setActiveScan(true);
   bleFlockScan->setInterval(100);
   bleFlockScan->setWindow(99);
   // Note: Bluedroid BLEScan doesn't have setMaxResults() like NimBLE.
-  // Unlimited results is the default behavior in Bluedroid.
-  bleFlockScan->start(0, nullptr, false);
+  if (!bleFlockScan->start(0, nullptr, false)) {
+    // Try again after the usual pause instead of pretending to scan.
+    bleFlockLastScanMs = millis();
+    if (bleFlockLastScanMs == 0) bleFlockLastScanMs = 1;   // 0 means "never scanned"
+    dualPrintln("[flockyou] BLE Flock scan could not start");
+    return;
+  }
   bleFlockScanning = true;
   bleFlockScanStartMs = millis();
   dualPrintln("[flockyou] BLE Flock scan started");
@@ -2090,7 +2606,7 @@ static void cydBleFlockTick() {
   if (bleFlockScanning) {
     if (now - bleFlockScanStartMs >= CYD_BLE_FLOCK_SCAN_DURATION_MS) {
       cydBleFlockStopScan();
-      bleFlockLastScanMs = now;
+      bleFlockLastScanMs = now ? now : 1;
     }
     return;
   }
@@ -2117,8 +2633,14 @@ static void cydInit() {
 // and extracts these fields:  mac_address, rssi, channel, frequency, ssid,
 // device_name, gps.latitude, gps.longitude, gps.accuracy.
 //
-// On CYD builds the paired phone can stream GPS into the device; when a fresh
-// fix is present, detections include gps.* fields for the DeFlock fork.
+// On CYD builds the paired phone can stream GPS into the device; once a fix
+// has arrived, detections include gps.* fields (with age_ms) for the phone
+// apps.
+//
+// Every line this function prints must be valid JSON on its own: the Flask
+// tool and the phone apps drop a line they cannot parse. From v1.4.0 to
+// v1.5.1 the comma between "ssid" and "confidence" was missing, so every
+// Wi-Fi detection was dropped.
 
 static void emitDetectionJSON(const char* mac, const char* method,
                               int8_t rssi, uint8_t ch, const char* ssid,
@@ -2126,19 +2648,11 @@ static void emitDetectionJSON(const char* mac, const char* method,
   char ssidEsc[sizeof(((FYDetection*)0)->ssid) * 6 + 1];
   jsonEscape(ssidEsc, sizeof(ssidEsc), ssid ? ssid : "");
   char oui[9];
-  uint8_t mbytes[6] = {0};
-  sscanf(mac, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
-         &mbytes[0], &mbytes[1], &mbytes[2], &mbytes[3], &mbytes[4], &mbytes[5]);
-  ouiFromMac(mbytes, oui, sizeof(oui));
+  strlcpy(oui, mac, sizeof(oui));        // "xx:xx:xx" of "xx:xx:xx:xx:xx:xx"
 
 #if CYD_BUILD
-  char gpsSuffix[180] = "";
-  if (cydGps.hasFix) {
-    snprintf(gpsSuffix, sizeof(gpsSuffix),
-             ",\"gps\":{\"latitude\":%.6f,\"longitude\":%.6f,\"accuracy\":%.1f,\"age_ms\":%lu,\"source\":\"%s\"}",
-             cydGps.lat, cydGps.lng, cydGps.accuracyM,
-             (unsigned long)(millis() - cydGps.lastFixMs), cydGps.source);
-  }
+  char gpsSuffix[180];
+  cydFormatGpsSuffix(gpsSuffix, sizeof(gpsSuffix));
 #endif
 
   dualPrintf(
@@ -2151,7 +2665,7 @@ static void emitDetectionJSON(const char* mac, const char* method,
       "\"rssi\":%d,"
       "\"channel\":%u,"
       "\"frequency\":%u,"
-      "\"ssid\":\"%s\""
+      "\"ssid\":\"%s\","
       "\"confidence\":\"%s\""
 #if CYD_BUILD
       "%s"
@@ -2440,7 +2954,16 @@ static void IRAM_ATTR wifiSniffer(void* buf, wifi_promiscuous_pkt_type_t type) {
 // ============================================================
 
 static void drainAlertQueue() {
+  // Reporting one alert takes a while (SD card, BLE, buzzer). When alerts
+  // arrive as fast as they are reported, stop after ALERT_DRAIN_BUDGET_MS and
+  // let loop() serve the display, touch, commands and the channel hop before
+  // coming back. At least one alert is handled per call.
+  const unsigned long startedAt = millis();
+  bool handledOne = false;
   while (true) {
+    if (handledOne && millis() - startedAt >= ALERT_DRAIN_BUDGET_MS) break;
+    handledOne = true;
+
     portENTER_CRITICAL(&queueMux);
     if (alertTail == alertHead) { portEXIT_CRITICAL(&queueMux); break; }
     AlertEntry e;
@@ -2475,19 +2998,23 @@ static void drainAlertQueue() {
     char oui[9];
     ouiFromMac(e.mac, oui, sizeof(oui));
     if (e.type == ALERT_SSID) {
+      // The SSID is whatever the transmitter chose. Print it escaped: a raw
+      // newline in it would start a line of its own on the receiving side.
+      char ssidEsc[sizeof(e.ssid) * 6 + 1];
+      jsonEscape(ssidEsc, sizeof(ssidEsc), e.ssid);
       dualPrintf("[flockyou] DETECT-SSID type=%s mac=%s ssid=\"%s\" rssi=%d ch=%u count=%d\n",
-                 e.frameKind, macStr, e.ssid, e.rssi, e.channel,
-                 (idx >= 0) ? (int)fyDet[idx].count : 0);
+                 e.frameKind, macStr, ssidEsc, e.rssi, e.channel,
+                 (int)fyDet[idx].count);
     } else {
       dualPrintf("[flockyou] DETECT-OUI mac=%s oui=%s rssi=%d ch=%u addr=%s count=%d\n",
                  macStr, oui, e.rssi, e.channel,
                  e.frameKind[0] ? e.frameKind : "addr2",
-                 (idx >= 0) ? (int)fyDet[idx].count : 0);
+                 (int)fyDet[idx].count);
     }
 
 #if CYD_BUILD
     cydRecordDetection(macStr, oui, method, e.rssi, e.channel,
-                       (idx >= 0) ? fyDet[idx].count : 0);
+                       channelFreqMhz(e.channel), fyDet[idx].count);
 #endif
 
     // Flask-compatible JSON line (parsed by api/flockyou.py over USB CDC).
@@ -2542,6 +3069,12 @@ static void heartbeatTick() {
 // ============================================================
 
 void setup() {
+#if CYD_BUILD
+  // loop() is away for tens of milliseconds at a time (SD card, display,
+  // BLE). At 115200 baud the default 256-byte receive buffer fills in 22 ms;
+  // a bigger one keeps commands and NMEA from a PC intact meanwhile.
+  Serial.setRxBufferSize(1024);
+#endif
   Serial.begin(115200);
 #if !CYD_BUILD
   // Crucial for USB-optional operation: without this, Serial.write() will
@@ -2615,12 +3148,15 @@ void setup() {
     .espnow_max_encrypt_num = 0,
     .magic = WIFI_INIT_CONFIG_MAGIC
   };
-  esp_wifi_init(&fyWifiCfg);
-  esp_wifi_set_storage(WIFI_STORAGE_RAM);
-  esp_wifi_set_mode(WIFI_MODE_NULL);
-  esp_wifi_start();
+  // Every step is checked. If the driver does not come up the board cannot
+  // hear anything, and it has to say so rather than report "started" and
+  // show SCAN.
+  esp_err_t wifiErr = esp_wifi_init(&fyWifiCfg);
+  if (wifiErr == ESP_OK) wifiErr = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+  if (wifiErr == ESP_OK) wifiErr = esp_wifi_set_mode(WIFI_MODE_NULL);
+  if (wifiErr == ESP_OK) wifiErr = esp_wifi_start();
 
-  applyInitialChannel();
+  if (wifiErr == ESP_OK) applyInitialChannel();
 
   wifi_promiscuous_filter_t filt = {
     .filter_mask = 0
@@ -2631,14 +3167,24 @@ void setup() {
         | WIFI_PROMIS_FILTER_MASK_DATA
 #endif
   };
-  esp_wifi_set_promiscuous_filter(&filt);
-  esp_wifi_set_promiscuous_rx_cb(&wifiSniffer);
-  esp_wifi_set_promiscuous(true);
+  if (wifiErr == ESP_OK) wifiErr = esp_wifi_set_promiscuous_filter(&filt);
+  if (wifiErr == ESP_OK) wifiErr = esp_wifi_set_promiscuous_rx_cb(&wifiSniffer);
+  if (wifiErr == ESP_OK) wifiErr = esp_wifi_set_promiscuous(true);
 
-  dualPrintln("[flockyou] merged WiFi detector started");
-  dualPrintf("[flockyou] mode=%s dwell_ms=%u start_channel=%u rssi_min=%d spiffs=%d\n",
-                channelModeName(), CHANNEL_DWELL_MS, currentChannel,
-                RSSI_MIN, fySpiffsReady ? 1 : 0);
+  if (wifiErr == ESP_OK) {
+    dualPrintln("[flockyou] merged WiFi detector started");
+    dualPrintf("[flockyou] mode=%s dwell_ms=%u start_channel=%u rssi_min=%d spiffs=%d\n",
+                  channelModeName(), CHANNEL_DWELL_MS, currentChannel,
+                  RSSI_MIN, fySpiffsReady ? 1 : 0);
+  } else {
+    fyWifiFailed = true;
+    sniffingStopped = true;   // nothing to hop
+    dualPrintf("[flockyou] WiFi sniffer FAILED to start (esp_err 0x%x): no Wi-Fi detection until reboot\n",
+               (unsigned)wifiErr);
+#if CYD_BUILD
+    cydDrawUi(true);
+#endif
+  }
 
   lastHeartbeat = millis();
   fyLastSaveAt  = millis();
@@ -2646,16 +3192,13 @@ void setup() {
 
 void loop() {
 #if CYD_BUILD
+  cydBleLinkTick();        // phone connected? restart advertising after a link ended
   cydSerialTick();
   cydBleDrainCommands();
   cydBleFlockTick();
+  cydBleFlockDrain();      // report what the BLE scan callback queued
   cydButtonTick();
   cydTouchTick();
-  if (cydBleConnectionChanged) {
-    cydBleConnectionChanged = false;
-    cydDrawUi(true);
-    cydEmitPairStatus();
-  }
   cydDrawUi(false);
 #endif
   updateChannelMode();

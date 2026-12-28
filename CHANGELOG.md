@@ -2,6 +2,45 @@
 
 All notable changes to CYD-Flock-You firmware are documented here.
 
+## [v1.5.2] — 2026-12-27
+
+Bug-fix release after a full read-through of `main.cpp`. The pairing protocol is unchanged: BLE name, UUIDs, commands and every existing JSON field are as in v1.5.1; `pair_status` gains three fields. Checked against the FlockFree parser (v1.9.5 and the `cyd-test-build` branch).
+
+### Fixed
+- **Every Wi-Fi detection was invalid JSON** (v1.4.0 – v1.5.1, CYD and XIAO builds): the comma between `"ssid"` and `"confidence"` was missing. Strict readers — `api/flockyou.py`, FlockFree up to 1.9.5 — dropped all Wi-Fi detections and the `FYSIM` test detection; only BLE detections and status lines got through.
+- **BLE scan callback did loop() work on the Bluetooth task.** It drew on the TFT, wrote the SD card, printed through the shared `dualPrintf` buffer, sent BLE notifications and drove the buzzer while `loop()` did the same on the other core. It now only recognises a signature and queues the match; `loop()` reports it.
+- Dangling pointer in the BLE 10-digit-name OUI cross-check (`getAddress().getNative()` points into a temporary).
+- **Lines reached the phone with pieces missing.** Bluedroid refuses a notification while the link's send queue is full and `notify()` only says so through its status callback, which was not looked at. A refused piece is now offered again; if the link stays congested the message is abandoned, counted, and the half-sent line is ended with a newline before anything else goes out.
+- Network names and BLE names are sent as plain ASCII with `\uXXXX` escapes. Raw bytes (invalid UTF-8) could make a line unreadable, and the human-readable `[flockyou] …` lines printed names unescaped, so a name containing a newline could forge a line of its own, e.g. a `pair_status`.
+- `FYGPS` accepted `nan`, `inf`, plain text and out-of-range values as coordinates; `"latitude":nan` then went into every detection. Latitude and longitude must now be numbers in range or the line is ignored. Other fields that cannot be read count as 0 and are clamped.
+- A command line longer than the buffer had its tail run as a command of its own (USB serial and BLE). Half a line left over from a dropped connection was glued to the first line of the next one.
+- "Phone connected" was tracked with a single flag set in the connect/disconnect callbacks. A second central leaving, or a disconnect event for a link that never came up, made the board stop sending to a phone that was still connected. The state is now read from the BLE server's connection count.
+- BLE advertising was restarted from two tasks at once (disconnect callback and end of scan); `BLEAdvertising::start()` is not safe for that. It is restarted from `loop()` only.
+- The FLOCK FOUND overlay was repainted on every pass of `loop()` for its whole 10 s (flicker, and about 30 ms per pass during which alerts, touch, commands and the channel hop waited). It is painted once.
+- Each BLE detection wrote two rows to `/flock.csv` (`ble_flock_battery` with frequency 0 and `ble_battery` with 2400). One row now: `ble_battery`, channel 0, 2400.
+- The BLE scan kept an object for every advertising device it heard until the next scan started, and slept the Bluetooth task 1 ms per repeated advertisement (`wantDuplicates = false`). It now asks for every advertisement, keeps nothing, and rate-limits reports itself (on appearance, then every 15 s while the beacon is heard — the pace reports had before).
+- Detection table full (200 MACs): a new device got no chirp, `count=0`, and was not saved. The entry that has been silent the longest is now reused; the BLE beacon table (50) does the same.
+- Method names were cut short: `wildcard_probe_ie_sig` in the session file and on the Last Detection screen, `hidden_beacon` in the log line.
+- A failed session save was retried on every pass of `loop()` instead of at the next autosave.
+- Wi-Fi driver errors at start-up were ignored and "detector started" was printed regardless. A failed start is now reported on serial/BLE and the SCAN screen shows `RF ERR`.
+- The clock stood still while a phone repeated its last fix with the old timestamp (FlockFree up to 1.9.5 does this every 5 s when parked).
+- Portrait layout: `BT+SCAN` and `FULL_HOP` ran out of their boxes; values that do not fit are drawn in the small font.
+- A BLE scan that failed to start was treated as running. The failure is now reported and the start is tried again after the usual pause.
+- `dualPrintf` output that was cut at the buffer size lost its newline; `dualPrintln` sent text and newline to the phone as two separate messages.
+
+### Changed
+- BLE notifications carry up to MTU − 3 bytes instead of always 20 (182 bytes with FlockFree, which negotiates MTU 185). Apps must reassemble lines across notifications, as before.
+- BLE battery beacons: the new-device chirp sounds when a beacon appears or returns after 30 s of silence, and the 10 s heartbeat runs while it is being heard, the same rules as for Wi-Fi. Before, the chirp repeated with every scan (about every 31 s).
+- `loop()` gives the alert queue at most 50 ms per pass; the USB serial receive buffer is 1024 bytes.
+
+### Added
+- `pair_status` fields `fw` (firmware version), `ble_queue_drops` (BLE matches lost because `loop()` was behind) and `ble_tx_drops` (messages that did not reach the phone in full).
+
+### Notes
+- The BLE scan runs 15 s and then pauses 16 s — the pause is counted from the end of a scan — so BLE is listened to about half the time, not 94 % as the v1.5.0 notes say. Left as it is, because the pause is also when the Wi-Fi sniffer has the radio to itself; comments and docs now describe what the code does.
+- With two centrals connected at once, a refused notification is only offered again when neither has it yet. The central further back in the stack's connection list can therefore still receive a damaged line while its own link is congested, as before; the other one is not affected. A single phone is not affected at all.
+- Any central can still connect and send commands (no pairing or bonding). Not addressed here.
+
 ## [Unreleased] — 2026-06-29
 
 ### Fixed
