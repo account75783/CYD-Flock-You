@@ -1,6 +1,6 @@
 # Other vendors' gear: identifiers used by the "gear" class (v1.6.0)
 
-Since v1.6.0 the firmware also recognises equipment of two vendors that are not ALPR cameras: **Axon** (body cameras, TASER weapons, in-car video) and **Motorola Solutions** (radios, body cameras, in-car video, fixed video). These are reported as `"event":"gear"`, logged to `/gear.csv` and never mixed with Flock detections. See [`docs/deflock-pairing-protocol.md`](../docs/deflock-pairing-protocol.md) for the event format.
+Since v1.6.0 the firmware also recognises equipment of two vendors that are not ALPR cameras: **Axon** (body cameras, TASER weapons, in-car video) and **Motorola Solutions** (radios, body cameras, in-car video, fixed video). On the CYD these are logged to `/gear.csv` and shown on the screen, never mixed with Flock detections and never sent to the phone. See [`docs/deflock-pairing-protocol.md`](../docs/deflock-pairing-protocol.md), "Gear Output".
 
 Every number below is one the vendor itself registered. Checked on 2026-12-27 against:
 

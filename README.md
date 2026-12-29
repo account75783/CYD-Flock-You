@@ -34,7 +34,7 @@ The phone app (FlockFree Navigation) receives the detection, places a review mar
 
 The CYD also continuously scans for Flock-style BLE signatures, with a live status indicator on the scan screen.
 
-Since v1.6.0 it also notices equipment of two other vendors, **Axon** and **Motorola Solutions** (body cameras, in-car video, radios). That is not a camera on a pole, so it is kept apart: its own event, its own log file (`/gear.csv`), a blue banner instead of the red alert. See [Other Vendors' Gear](#other-vendors-gear-axon-motorola-solutions).
+Since v1.6.0 it also notices equipment of two other vendors, **Axon** and **Motorola Solutions** (body cameras, in-car video, radios). That is not a camera on a pole, so it is kept apart and stays on the board: its own log file on the SD card (`/gear.csv`) and its own screen, **Axon detected** on blue or **Motorola detected** on yellow. Nothing about it is sent to the phone. See [Other Vendors' Gear](#other-vendors-gear-axon-motorola-solutions).
 
 ## Repository Pair
 
@@ -323,20 +323,20 @@ Target OUI list: 33 prefixes — see [`datasets/NitekryDPaul_wifi_ouis.md`](data
 
 ## Other Vendors' Gear (Axon, Motorola Solutions)
 
-Added in v1.6.0. Body cameras, in-car video and radios are carried by people and built into vehicles; they say that this vendor's equipment is nearby, not that there is a camera to map. So they never appear as detections:
+Added in v1.6.0. Body cameras, in-car video and radios are carried by people and built into vehicles; they say that this vendor's equipment is nearby, not that there is a camera to map. So they never appear as detections, and since v1.6.1 the CYD keeps them to itself: SD card and screen, nothing over Bluetooth or the serial port.
 
 | | Flock detection | Gear |
 |---|---|---|
-| JSON event | `"event":"detection"` | `"event":"gear"` with `"vendor":"axon"` or `"motorola"`; no `detection_method` |
+| Sent to the phone / serial port | `"event":"detection"` | nothing (CYD). A board without card and screen prints `"event":"gear"` on its serial port. |
 | SD card | `/flock.csv` | `/gear.csv` |
-| Screen | red **FLOCK FOUND**, 10 s | blue **AXON** / **MOTOROLA** · GEAR NEARBY, 4 s; the red alert always wins |
+| Screen | red **FLOCK FOUND**, 10 s | **Axon detected** on blue or **Motorola detected** on yellow, 4 s; the red alert always wins |
 | Sound | two rising chirps, then the heartbeat | one low beep (at most one every 3 s) |
-| Phone app | review marker | ignored by FlockFree as it is today |
-| `pair_status` | `detections`, `ble_detections` | `gear_axon`, `gear_motorola` |
+| Phone app | review marker | never hears of it |
+| `pair_status` | `detections`, `ble_detections` | not included |
 
-A device is reported when it appears, every 30 s while it stays in range, and again when it comes back after a minute of silence.
+A device is logged when it appears, every 30 s while it stays in range, and again when it comes back after a minute of silence. The screen and the beep come when it appears or comes back.
 
-How it is recognised (`signature` in the event): the sender address of a Wi-Fi frame in one of the vendor's registered address blocks (`wifi_oui`), a BLE advertisement with the vendor's Bluetooth company ID (`ble_company_id`) or one of its registered service numbers (`ble_service_uuid`), or a BLE advertisement from a public address in one of the blocks (`ble_oui`).
+How it is recognised (`signature` in `/gear.csv`): the sender address of a Wi-Fi frame in one of the vendor's registered address blocks (`wifi_oui`), a BLE advertisement with the vendor's Bluetooth company ID (`ble_company_id`) or one of its registered service numbers (`ble_service_uuid`), or a BLE advertisement from a public address in one of the blocks (`ble_oui`).
 
 The identifiers, their sources, and what was left out on purpose (Motorola phones, among others) are in [`datasets/gear_identifiers.md`](datasets/gear_identifiers.md). Axon holds exactly one address block; for Motorola Solutions the list is what the registries say and has not been confirmed in the field.
 

@@ -199,9 +199,9 @@ Axon and Motorola Solutions equipment is a class of its own, not a detection. In
 
 - the identifier tables and the matchers are under `OTHER VENDORS' GEAR`;
 - the Wi-Fi sniffer and the BLE scan callback only recognise a device and put it in the gear queue (`gearEnqueue`), at most once a second per device;
-- `loop()` reports from that queue (`gearDrain` → `gearReport`): log line, `"event":"gear"` JSON, and on the CYD a row in `/gear.csv`, the blue banner and a beep.
+- `loop()` reports from that queue (`gearDrain` → `gearReport`). On the CYD that is a row in `/gear.csv`, the banner ("Axon detected" on blue, "Motorola detected" on yellow) and a beep, and nothing else: no line to the phone or the serial port, no count in `pair_status`. Keep it that way; `dualPrintf()` goes to the phone. A board without card and screen prints a log line and an `"event":"gear"` JSON line on its serial port instead.
 
-To add a vendor: a `GEAR_…` number, its rows in `gearOuis[]`, its Bluetooth numbers in `gearVendorForBleCompany()` / `gearVendorForBleService()`, its name in `gearVendorName()`, a counter in `pair_status`. Use numbers the vendor registered itself and write the source into [`datasets/gear_identifiers.md`](datasets/gear_identifiers.md).
+To add a vendor: a `GEAR_…` number, its rows in `gearOuis[]`, its Bluetooth numbers in `gearVendorForBleCompany()` / `gearVendorForBleService()`, its name in `gearVendorName()`, its banner in `cydDrawUi()`. Use numbers the vendor registered itself and write the source into [`datasets/gear_identifiers.md`](datasets/gear_identifiers.md).
 
 ### Build Targets
 

@@ -4,7 +4,15 @@ All notable changes to CYD-Flock-You firmware are documented here.
 
 ## [v1.6.1] — 2026-12-29
 
-v1.6.0 with the display fixes of v1.5.3, which are described under v1.5.3 below. Nothing else changes; `pair_status` reports `"fw":"1.6.1"`. The banner for other vendors' gear was already painted once and is left as it is; the display test covers it.
+v1.6.0 with the display fixes of v1.5.3, which are described under v1.5.3 below, and with Axon and Motorola gear kept on the board. `pair_status` reports `"fw":"1.6.1"`.
+
+### Changed
+- **Axon and Motorola detections are no longer sent to the phone.** On the CYD they are written to `/gear.csv` on the SD card and shown on the screen, and that is all: no `gear` event and no `[flockyou] GEAR` line over Bluetooth or USB serial, no `gear_axon` / `gear_motorola` in `pair_status`, no log line when the banner is dismissed. v1.6.0 sent all of these; it was never released.
+- **The banner says what was found.** "Axon detected" in white on blue, "Motorola detected" in dark text on yellow, 4 s, touch dismisses it. It was "AXON" or "MOTOROLA" over "GEAR NEARBY", on blue for both. The red FLOCK FOUND still wins the screen, and the beep is unchanged.
+- A board without SD card, screen and phone link (the XIAO builds) still prints the log line and the `gear` event on its serial port; it has nowhere else to report.
+
+### Notes
+- Checked on the emulated screen (both banners, both ways up) and compiled on GitHub. Not yet run on a board.
 
 ## [v1.6.0] — 2026-12-27
 
@@ -25,7 +33,7 @@ Faster channel hop, the Flock identifiers published since v1.5.1, a separate cla
   - a log line `[flockyou] GEAR vendor=… via=… mac=…`;
   - on the CYD: a row in **`/gear.csv`** (own file, `/flock.csv` is untouched), a blue `AXON` / `MOTOROLA` · `GEAR NEARBY` banner for 4 s (touch dismisses it; `FLOCK FOUND` always wins the screen) and one low beep (900 Hz, at most one every 3 s).
   - Gear has a queue of its own between the radio tasks and `loop()`, so a crowd of it cannot push a Flock alert out.
-- `pair_status` fields `gear_axon` and `gear_motorola`: devices found since boot.
+- `pair_status` fields `gear_axon` and `gear_motorola`: devices found since boot. (Removed again in v1.6.1, with everything else about gear that went to the phone.)
 - **ESP32-C5 (experimental): `[env:xiao_esp32c5]`**, a headless dual-band build for the Seeed XIAO ESP32-C5 that also hops the 5 GHz channels 36–48 and 149–165. Not compiled for the chip and not run on one; see [`docs/esp32-c5-plan.md`](docs/esp32-c5-plan.md) for what was checked instead, the bring-up steps and the plan for Bluetooth and a display.
 - `"protocol"` is `wifi_5ghz` and `"frequency"` the real centre frequency for frames received on a 5 GHz channel (dual-band boards only; the CYD always says `wifi_2_4ghz`).
 - Start-up line `[flockyou] firmware 1.6.0, bands: …`.

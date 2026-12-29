@@ -39,13 +39,13 @@ The CYD replies immediately, and also repeats this every 5 seconds:
 
 Use `device == "CYD-Flock-You"` and `protocol_version == 1` as the pairing check.
 
-Current firmware also includes diagnostic fields in `pair_status` (full line, v1.6.0):
+Current firmware also includes diagnostic fields in `pair_status` (full line, v1.6.1):
 
 ```json
-{"event":"pair_status","device":"CYD-Flock-You","fw":"1.6.0","protocol_version":1,"features":["wifi_promisc","phone_gps","sd_csv","tft_status","ble_uart"],"ble_connected":true,"gps":true,"sd":true,"detections":0,"csv_rows":0,"ble_detections":0,"scan_mode":"FULL_HOP","channel":6,"rx_frames":1000,"rx_mgmt":900,"rx_data":100,"queue_drops":0,"ble_queue_drops":0,"ble_tx_drops":0,"gear_axon":0,"gear_motorola":0,"method_counts":{"oui_addr2":0,"oui_addr1":0,"oui_addr3":0,"ssid":0,"wildcard_probe":0,"hidden_ssid":0,"wildcard_probe_ie_sig":0}}
+{"event":"pair_status","device":"CYD-Flock-You","fw":"1.6.1","protocol_version":1,"features":["wifi_promisc","phone_gps","sd_csv","tft_status","ble_uart"],"ble_connected":true,"gps":true,"sd":true,"detections":0,"csv_rows":0,"ble_detections":0,"scan_mode":"FULL_HOP","channel":6,"rx_frames":1000,"rx_mgmt":900,"rx_data":100,"queue_drops":0,"ble_queue_drops":0,"ble_tx_drops":0,"method_counts":{"oui_addr2":0,"oui_addr1":0,"oui_addr3":0,"ssid":0,"wildcard_probe":0,"hidden_ssid":0,"wildcard_probe_ie_sig":0}}
 ```
 
-Pick fields by name and ignore the ones you do not know; new ones are added from time to time (`fw`, `ble_queue_drops` and `ble_tx_drops` in v1.5.2; `gear_axon` and `gear_motorola` in v1.6.0). The same goes for events: a line whose `event` you do not know (`gear` since v1.6.0) is to be skipped, not treated as an error.
+Pick fields by name and ignore the ones you do not know; new ones are added from time to time (`fw`, `ble_queue_drops` and `ble_tx_drops` in v1.5.2), and one can go again (`gear_axon` and `gear_motorola` existed in v1.6.0 only). The same goes for events: a line whose `event` you do not know is to be skipped, not treated as an error.
 
 Use these during field testing:
 
@@ -54,7 +54,6 @@ Use these during field testing:
 - `queue_drops > 0`: the Wi-Fi callback is producing alerts faster than the loop can drain them.
 - `ble_queue_drops > 0`: the same for matches from the BLE scan.
 - `ble_tx_drops > 0`: messages that did not reach the phone in full because the BLE link stayed congested.
-- `gear_axon`, `gear_motorola`: Axon and Motorola Solutions devices found since boot (see [Gear Output](#gear-output)). They are not part of `detections`.
 
 ## Phone GPS Input
 
@@ -130,10 +129,12 @@ The app should treat these as candidate observations, not submissions.
 
 ## Gear Output
 
-Since v1.6.0. Equipment of Axon and Motorola Solutions (body cameras, in-car video, radios) is reported with an event of its own:
+Equipment of Axon and Motorola Solutions (body cameras, in-car video, radios) is recognised since v1.6.0. **The CYD does not send it to the phone.** Since v1.6.1 it stays on the board: a row in `/gear.csv` on the SD card (see below) and a screen of its own, "Axon detected" on blue or "Motorola detected" on yellow. There is no event for it on the BLE link or the USB serial port, and no count in `pair_status`. v1.6.0 sent a `gear` event and two counters; no released firmware did.
+
+Only a board without SD card, screen and phone link (the XIAO builds) reports gear on its serial port, because it has nowhere else to put it:
 
 ```json
-{"event":"gear","vendor":"axon","signature":"ble_company_id","protocol":"ble","mac_address":"d3:11:22:33:44:01","oui":"d3:11:22","device_name":"","rssi":-61,"channel":0,"frequency":2400,"count":1,"gps":{"latitude":45.171234,"longitude":-93.225678,"accuracy":6.5,"age_ms":250,"source":"phone"}}
+{"event":"gear","vendor":"axon","signature":"wifi_oui","protocol":"wifi_2_4ghz","mac_address":"00:25:df:33:44:01","oui":"00:25:df","device_name":"","rssi":-61,"channel":6,"frequency":2437,"count":1}
 ```
 
 | Field | Values |
@@ -144,13 +145,10 @@ Since v1.6.0. Equipment of Axon and Motorola Solutions (body cameras, in-car vid
 | `channel`, `frequency` | Wi-Fi channel and MHz; `0` and `2400` for BLE |
 | `device_name` | the BLE name if the device sent one, otherwise empty |
 | `count` | times this device was heard since it was first found (the radio side passes on at most one sighting per second) |
-| `gps` | as in a detection; absent until a first fix |
 
-There is no `detection_method` and no `ssid`. That is deliberate: this is not a camera candidate, and readers that take every line with `detection_method` for one (the Flask dashboard, anything grepping the stream) pass it by. FlockFree up to 1.9.5 and the `cyd-test-build` branch ignore the event.
+There is no `detection_method` and no `ssid`. That is deliberate: this is not a camera candidate, and readers that take every line with `detection_method` for one (the Flask dashboard, anything grepping the stream) pass it by.
 
 A device is reported when it appears, every 30 seconds while it is heard, and again when it returns after 60 seconds of silence. A BLE device that changes its address is a new device. The identifier list and its sources are in [`../datasets/gear_identifiers.md`](../datasets/gear_identifiers.md).
-
-An app that wants to show gear should keep it visibly apart from camera candidates and must not offer it for upload to OpenStreetMap: it is equipment on a person or in a vehicle, not a fixed installation.
 
 ## DeFlock Candidate Flow
 

@@ -123,6 +123,7 @@ static uint16_t cydScreenH = CYD_TFT_H;
 #define CYD_COLOR_DANGER      0xC0E5
 #define CYD_COLOR_GREEN       0x35C9
 #define CYD_COLOR_AMBER       0xFD20
+#define CYD_COLOR_YELLOW      0xFFE0
 #define CYD_COLOR_TEXT        0xFFFF
 #define CYD_COLOR_MUTED       0x9CD3
 #define CYD_COLOR_LINE        0x067A
@@ -392,10 +393,14 @@ static void IRAM_ATTR enqueueAlert(AlertType type, const uint8_t* mac, int8_t rs
 //
 // Not ALPR cameras: body cameras, in-car video, radios and the like. They
 // say that this vendor's equipment is nearby, usually carried by a person or
-// built into a vehicle. So they are kept apart from Flock detections: an
-// event of their own ("gear", never "detection"), a log file of their own, a
-// banner of their own. The phone app and the dashboard treat "detection"
-// events as camera candidates and must not be handed these.
+// built into a vehicle. So they are kept apart from Flock detections, and on
+// the CYD they stay on the board: a row in a log file of their own on the SD
+// card and a banner on the screen ("Axon detected" on blue, "Motorola
+// detected" on yellow). Nothing about them is sent to the phone or printed
+// on the serial port: no event, no log line, no count in pair_status.
+// A board without screen, card and phone link (the XIAO builds) has only its
+// serial port to report on and prints a "gear" event there, which is never a
+// "detection": the dashboard treats those as camera candidates.
 //
 // Every number below is one the vendor itself registered, checked against
 // the IEEE and Bluetooth SIG registries (2026-12):
@@ -610,7 +615,6 @@ typedef struct {
 } GearDevice;
 
 static GearDevice gearDevices[GEAR_MAX_DEVICES];
-static uint32_t gearFound[GEAR_VENDOR_COUNT];   // devices found since boot, by vendor
 
 // ============================================================
 // DETECTION TABLE  (on-device storage, persisted to SPIFFS)
@@ -744,8 +748,9 @@ static bool cydFlashActive = false;
 // WIFI, 2 = overlay saying BLE. The overlay is painted once, not every pass.
 static uint8_t cydFlashPainted = 0;
 
-// Banner for other vendors' gear (Axon, Motorola Solutions): blue, shorter
-// than FLOCK FOUND and never painted over it. Rows go to a file of their own.
+// Banner for other vendors' gear: "Axon detected" on blue, "Motorola
+// detected" on yellow. Shorter than FLOCK FOUND and never painted over it.
+// Rows go to a file of their own.
 #define CYD_GEAR_BANNER_MS 4000
 #define CYD_GEAR_FILE      "/gear.csv"
 static uint8_t cydGearBannerVendor = GEAR_NONE;    // vendor to show; GEAR_NONE = no banner
@@ -1807,8 +1812,6 @@ static void cydEmitPairStatus() {
       "\"queue_drops\":%lu,"
       "\"ble_queue_drops\":%lu,"
       "\"ble_tx_drops\":%lu,"
-      "\"gear_axon\":%lu,"
-      "\"gear_motorola\":%lu,"
       "\"method_counts\":{\"oui_addr2\":%lu,\"oui_addr1\":%lu,\"oui_addr3\":%lu,\"ssid\":%lu,\"wildcard_probe\":%lu,\"hidden_ssid\":%lu,\"wildcard_probe_ie_sig\":%lu}}\n",
       CYD_PAIR_NAME,
       CYD_FW_VERSION,
@@ -1827,8 +1830,6 @@ static void cydEmitPairStatus() {
       (unsigned long)alertQueueDrops,
       (unsigned long)cydBleFlockQueueDropCount(),
       (unsigned long)cydBleTxDrops,
-      (unsigned long)gearFound[GEAR_AXON],
-      (unsigned long)gearFound[GEAR_MOTOROLA],
       (unsigned long)methodCounts[ALERT_OUI_ADDR2],
       (unsigned long)methodCounts[ALERT_OUI_ADDR1],
       (unsigned long)methodCounts[ALERT_OUI_ADDR3],
@@ -1973,14 +1974,18 @@ static void cydDrawUi(bool force = false) {
   if (cydGearBannerVendor != GEAR_NONE) {
     if (now - cydGearBannerStartMs < CYD_GEAR_BANNER_MS) {
       if (force || cydGearBannerPainted != cydGearBannerVendor) {
-        tft.fillScreen(CYD_COLOR_BLUE);
+        // "Axon detected": white on blue. "Motorola detected": dark on
+        // yellow. Two lines, so that it fits the upright screen as well.
+        const bool axon = (cydGearBannerVendor == GEAR_AXON);
+        const uint16_t bannerBg = axon ? CYD_COLOR_BLUE : CYD_COLOR_YELLOW;
+        const uint16_t bannerFg = axon ? CYD_COLOR_TEXT : CYD_COLOR_BG;
+        tft.fillScreen(bannerBg);
         tft.setTextDatum(MC_DATUM);
+        tft.setTextColor(bannerFg, bannerBg);
+        tft.setTextSize(4);
+        tft.drawString(axon ? "Axon" : "Motorola", cydScreenW / 2, cydScreenH / 2 - 22);
         tft.setTextSize(3);
-        tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_BLUE);
-        tft.drawString(cydGearBannerVendor == GEAR_AXON ? "AXON" : "MOTOROLA",
-                       cydScreenW / 2, cydScreenH / 2 - 14);
-        tft.setTextSize(2);
-        tft.drawString("GEAR NEARBY", cydScreenW / 2, cydScreenH / 2 + 18);
+        tft.drawString("detected", cydScreenW / 2, cydScreenH / 2 + 14);
         tft.setTextSize(1);
         tft.drawString("touch to dismiss", cydScreenW / 2, cydScreenH / 2 + 46);
         tft.setTextDatum(TL_DATUM);  // restore default
@@ -2196,11 +2201,11 @@ static void cydTouchTick() {
       cydLastTouchDown = down;
       return;
     }
-    // The same for the gear banner
+    // The same for the gear banner. No log line: nothing about gear leaves
+    // the board, and this line would go to the phone like every other.
     if (cydGearBannerVendor != GEAR_NONE) {
       cydGearBannerVendor = GEAR_NONE;
       cydDrawUi(true);
-      dualPrintf("[cyd] touch -> gear banner dismissed\n");
       cydLastTouchDown = down;
       return;
     }
@@ -3676,34 +3681,38 @@ static GearDevice* gearFind(const GearHit& hit, uint32_t now, bool* outIsNew) {
   d.lastReport = now;
   d.count = 1;
   d.used = true;
-  if (hit.vendor < GEAR_VENDOR_COUNT) gearFound[hit.vendor]++;
   *outIsNew = true;
   return &d;
 }
 
-// One "gear" event: a log line, a JSON line and, on the CYD, a CSV row and
-// the banner. The JSON has no "detection_method" on purpose: readers that
-// take every line with that key for a camera (the dashboard, the phone app)
-// pass this one by.
+// Reports one piece of gear.
+//
+// On the CYD it stays on the board: a row in /gear.csv and, when the device
+// is newly found, the banner and one beep. Nothing goes to the phone and
+// nothing to the serial port. dualPrintf() writes to both, so it is not
+// used on this path.
+//
+// A board without card, screen and phone link has only its serial port. It
+// prints a log line and a "gear" JSON line there. The JSON has no
+// "detection_method" on purpose: the dashboard takes every line with that
+// key for a camera and passes this one by.
 static void gearReport(const GearDevice& d, bool fresh) {
   char macStr[18];
   macToStr(d.mac, macStr, sizeof(macStr));
   char oui[9];
   ouiFromMac(d.mac, oui, sizeof(oui));
-  char nameEsc[sizeof(d.name) * 6 + 1];
-  jsonEscape(nameEsc, sizeof(nameEsc), d.name);
   const bool overWifi = (d.sig == GEAR_SIG_WIFI_OUI);
   const uint16_t freqMhz = overWifi ? channelFreqMhz(d.channel) : 2400;
+
+#if CYD_BUILD
+  cydGearRecord(d, macStr, oui, freqMhz, fresh);
+#else
+  char nameEsc[sizeof(d.name) * 6 + 1];
+  jsonEscape(nameEsc, sizeof(nameEsc), d.name);
 
   dualPrintf("[flockyou] GEAR vendor=%s via=%s mac=%s name=\"%s\" rssi=%d ch=%u count=%u\n",
              gearVendorName(d.vendor), gearSigName(d.sig), macStr, nameEsc,
              (int)d.rssi, (unsigned)d.channel, (unsigned)d.count);
-
-#if CYD_BUILD
-  cydGearRecord(d, macStr, oui, freqMhz, fresh);
-  char gpsSuffix[180];
-  cydFormatGpsSuffix(gpsSuffix, sizeof(gpsSuffix));
-#endif
 
   dualPrintf(
       "{\"event\":\"gear\","
@@ -3717,25 +3726,19 @@ static void gearReport(const GearDevice& d, bool fresh) {
       "\"channel\":%u,"
       "\"frequency\":%u,"
       "\"count\":%u"
-#if CYD_BUILD
-      "%s"
-#endif
       "}\n",
       gearVendorName(d.vendor), gearSigName(d.sig),
       overWifi ? channelBandName(d.channel) : "ble",
       macStr, oui, nameEsc, (int)d.rssi,
-      (unsigned)d.channel, (unsigned)freqMhz, (unsigned)d.count
-#if CYD_BUILD
-      , gpsSuffix
+      (unsigned)d.channel, (unsigned)freqMhz, (unsigned)d.count);
 #endif
-      );
 
   if (fresh) gearBeep();
 }
 
 // Takes what the radio tasks queued and reports a device when it is found,
 // when it comes back after GEAR_REDISCOVER_MS, and every GEAR_REPORT_MS
-// while it stays. Reporting costs time (card, phone link, buzzer), so like
+// while it stays. Reporting costs time (card, buzzer), so like
 // drainAlertQueue() this stops after ALERT_DRAIN_BUDGET_MS and carries on at
 // the next pass of loop(); what does not fit in the queue meanwhile is
 // queued again by the radio task a second later.
