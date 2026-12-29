@@ -154,7 +154,10 @@ def main():
     by_name = {f['name']: f for f in frames}
     problems = 0
 
-    scratch = [f for f in frames if f['kind'] in ('full', 'ref') and f['group'] in ('static', 'rotate', 'fuzz')]
+    # alerts paint the whole screen too, so their layout is checked like a fresh screen
+    scratch = [f for f in frames
+               if (f['kind'] in ('full', 'ref') and f['group'] in ('static', 'rotate', 'fuzz'))
+               or f['group'] == 'overlay']
     print('== layout (%d frames drawn from scratch)' % len(scratch))
     seen = {}
     for f in scratch:
