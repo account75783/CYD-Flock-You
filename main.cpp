@@ -27,7 +27,7 @@
 #define CYD_BOOT_BUTTON_PIN   0
 #define CYD_SD_CS_PIN         5
 #define CYD_LOG_FILE          "/flock.csv"
-#define CYD_FW_VERSION        "1.5.2"
+#define CYD_FW_VERSION        "1.5.3"
 #define CYD_PROTOCOL_VERSION  1
 #define CYD_PAIR_NAME         "CYD-Flock-You"
 #define CYD_GPS_STALE_MS      10000
@@ -406,6 +406,13 @@ static bool cydSdReady = false;
 static uint32_t cydCsvRows = 0;
 static uint32_t cydSdFailures = 0;
 static unsigned long cydLastUiDraw = 0;
+// True while cydDrawUi() paints a whole screen: frames, labels and everything
+// else that never changes are due. The once-a-second refresh leaves it false
+// and only writes the values over the old ones.
+static bool cydUiFull = true;
+// The BT pill of the SCAN footer as it stands on the panel:
+// 0 = not painted, 1 = "BT WAIT", 2 = "BT OK".
+static uint8_t cydUiBtPill = 0;
 static unsigned long cydLastButtonAt = 0;
 static bool cydLastButtonState = HIGH;
 static uint8_t cydTftRotation = CYD_TFT_ROTATION;
@@ -1238,23 +1245,49 @@ static void cydDrawPanel(int x, int y, int w, int h) {
   tft.drawRoundRect(x, y, w, h, 6, CYD_COLOR_LINE);
 }
 
+// Writes `text` into a field that is `fieldW` pixels wide and 8 * `size` high,
+// with its top left corner at x,y. Each pixel of the field is written once:
+// the characters in their final colours and the rest in `bg`. What stood
+// there before is gone without the field ever being blank, so a refresh that
+// changes nothing cannot be seen. Text that does not fit is cut off; nothing
+// is ever drawn outside the field.
+static void cydDrawField(int x, int y, int fieldW, uint8_t size,
+                         const char* text, uint16_t fg, uint16_t bg) {
+  char buf[40];
+  size_t room = (size_t)(fieldW / (6 * size));   // a character is 6 * size wide
+  if (room > sizeof(buf) - 1) room = sizeof(buf) - 1;
+  strlcpy(buf, text ? text : "", room + 1);
+  tft.setTextSize(size);
+  tft.setTextColor(fg, bg);
+  tft.setTextPadding(fieldW);
+  tft.drawString(buf, x, y);
+  tft.setTextPadding(0);
+}
+
+// A box with a small label and a value. The frame and the label are painted
+// only when the whole screen is (cydUiFull); the value is written over the
+// old one each time.
 static void cydDrawMetricBox(int x, int y, int w, int h,
                              const char* label, const char* value,
                              uint16_t valueColor) {
-  cydDrawPanel(x, y, w, h);
-  tft.setTextSize(1);
-  tft.setTextColor(CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
-  tft.drawString(label, x + 8, y + 4);
-  // Values are drawn double size. One that would run past its box (the narrow
-  // portrait boxes cannot hold "FULL_HOP" or "BT+SCAN") drops to normal size.
-  int valueY = y + 16;
-  tft.setTextSize(2);
-  if (tft.textWidth(value) > w - 12) {
+  if (cydUiFull) {
+    cydDrawPanel(x, y, w, h);
     tft.setTextSize(1);
-    valueY = y + 20;
+    tft.setTextColor(CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
+    tft.drawString(label, x + 8, y + 4);
   }
-  tft.setTextColor(valueColor, CYD_COLOR_SURFACE);
-  tft.drawString(value, x + 8, valueY);
+  // Values are drawn double size. One that would run past its box drops to
+  // normal size: 8 pixels high in the middle of the 16, so the strips above
+  // and below it are cleared of what a larger value may have left there.
+  const int fieldW = w - 12;
+  tft.setTextSize(2);
+  if (tft.textWidth(value) <= fieldW) {
+    cydDrawField(x + 8, y + 16, fieldW, 2, value, valueColor, CYD_COLOR_SURFACE);
+  } else {
+    tft.fillRect(x + 8, y + 16, fieldW, 4, CYD_COLOR_SURFACE);
+    cydDrawField(x + 8, y + 20, fieldW, 1, value, valueColor, CYD_COLOR_SURFACE);
+    tft.fillRect(x + 8, y + 28, fieldW, 4, CYD_COLOR_SURFACE);
+  }
 }
 
 static void cydDrawMetricNumberBox(int x, int y, int w, int h,
@@ -1273,6 +1306,31 @@ static void cydDrawMetricSignedBox(int x, int y, int w, int h,
   cydDrawMetricBox(x, y, w, h, label, buf, valueColor);
 }
 
+// A number with decimals and, if wanted, its unit: "41.87812", "3.8 m".
+// Number and unit are one text, so the unit follows the number wherever it
+// ends. (Drawn separately at a fixed place, "m" stood far from a short
+// number and under the digits of one above 999.9.)
+static void cydDrawMetricFloatBox(int x, int y, int w, int h,
+                                  const char* label, double value, int decimals,
+                                  const char* unit, uint16_t valueColor) {
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%.*f%s", decimals, value, unit ? unit : "");
+  cydDrawMetricBox(x, y, w, h, label, buf, valueColor);
+}
+
+// The panel with the one large word on the SCAN screen.
+static void cydDrawStatusPanel(int x, int y, int w, int h,
+                               const char* label, const char* value,
+                               uint16_t valueColor) {
+  if (cydUiFull) {
+    cydDrawPanel(x, y, w, h);
+    tft.setTextSize(1);
+    tft.setTextColor(CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
+    tft.drawString(label, x + 10, y + 6);
+  }
+  cydDrawField(x + 10, y + 18, w - 14, 4, value, valueColor, CYD_COLOR_SURFACE);
+}
+
 static void cydDrawFlockFreeMark(int x, int y, int w, int h) {
   tft.fillRoundRect(x, y, w, h, 8, CYD_COLOR_NAVY);
   tft.drawRoundRect(x, y, w, h, 8, CYD_COLOR_CYAN);
@@ -1289,29 +1347,59 @@ static void cydDrawDashboardFooter(unsigned long now) {
   cydFormatClock(timeBuf, sizeof(timeBuf), now);
 
   const int footerY = cydScreenH - 39;
-  tft.fillRect(0, footerY, cydScreenW, 39, CYD_COLOR_NAVY);
-  tft.drawFastHLine(0, footerY, cydScreenW, CYD_COLOR_CYAN);
-  tft.setTextSize(1);
-  tft.fillRoundRect(8, footerY + 7, 64, 15, 7,
-                    cydBleClientConnected ? CYD_COLOR_GREEN : CYD_COLOR_AMBER);
-  tft.setTextColor(CYD_COLOR_BG,
-                   cydBleClientConnected ? CYD_COLOR_GREEN : CYD_COLOR_AMBER);
-  tft.drawString(cydBleClientConnected ? "BT OK" : "BT WAIT", 14, footerY + 10);
-
-  tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_NAVY);
-  tft.drawString(timeBuf, cydScreenW - 72, footerY + 10);
-
-  if (cydLastLocationValid) {
-    tft.setTextColor(CYD_COLOR_MUTED, CYD_COLOR_NAVY);
-    tft.drawString("LAST LOC", 84, footerY + 9);
-    tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_NAVY);
-    tft.drawFloat(cydLastLat, 4, 84, footerY + 24);
-    tft.drawString(",", 138, footerY + 24);
-    tft.drawFloat(cydLastLng, 4, 148, footerY + 24);
-  } else {
-    tft.setTextColor(CYD_COLOR_MUTED, CYD_COLOR_NAVY);
-    tft.drawString("LAST LOC: none", 84, footerY + 24);
+  if (cydUiFull) {
+    tft.fillRect(0, footerY, cydScreenW, 39, CYD_COLOR_NAVY);
+    tft.drawFastHLine(0, footerY, cydScreenW, CYD_COLOR_CYAN);
+    cydUiBtPill = 0;
   }
+
+  // The pill is a filled shape with text on it: painted when it changes.
+  const uint8_t pill = cydBleClientConnected ? 2 : 1;
+  if (cydUiBtPill != pill) {
+    const uint16_t pillColor = cydBleClientConnected ? CYD_COLOR_GREEN : CYD_COLOR_AMBER;
+    tft.fillRoundRect(8, footerY + 7, 64, 15, 7, pillColor);
+    tft.setTextSize(1);
+    tft.setTextColor(CYD_COLOR_BG, pillColor);
+    tft.drawString(cydBleClientConnected ? "BT OK" : "BT WAIT", 14, footerY + 10);
+    cydUiBtPill = pill;
+  }
+
+  cydDrawField(cydScreenW - 72, footerY + 10, 30, 1, timeBuf, CYD_COLOR_TEXT, CYD_COLOR_NAVY);
+
+  // Upper line: the label, 8 characters (the clock stands to its right).
+  // Lower line: 19 characters, "-89.9999, -179.9999" is the longest.
+  char loc[24];
+  if (cydLastLocationValid) {
+    snprintf(loc, sizeof(loc), "%.4f, %.4f", cydLastLat, cydLastLng);
+    cydDrawField(84, footerY + 9, 48, 1, "LAST LOC", CYD_COLOR_MUTED, CYD_COLOR_NAVY);
+    cydDrawField(84, footerY + 24, 114, 1, loc, CYD_COLOR_TEXT, CYD_COLOR_NAVY);
+  } else {
+    cydDrawField(84, footerY + 9, 48, 1, "", CYD_COLOR_MUTED, CYD_COLOR_NAVY);
+    cydDrawField(84, footerY + 24, 114, 1, "LAST LOC: none", CYD_COLOR_MUTED, CYD_COLOR_NAVY);
+  }
+}
+
+// The two lines under the boxes of the Last Detection screen. They stand on
+// the bare background, where nothing else would ever wipe a longer text.
+static void cydDrawLastLines(int timeY, int locY, int decimals, unsigned long now) {
+  char timeBuf[8];
+  cydFormatClock(timeBuf, sizeof(timeBuf), now);
+  if (cydUiFull) {
+    tft.setTextSize(1);
+    tft.setTextColor(CYD_COLOR_MUTED, CYD_COLOR_BG);
+    tft.drawString("TIME", 8, timeY);
+    tft.drawString("LOC", 8, locY);
+  }
+  cydDrawField(50, timeY, 30, 1, timeBuf, CYD_COLOR_TEXT, CYD_COLOR_BG);
+
+  // 21 characters: "-89.99999, -179.99999" is the longest.
+  char loc[28];
+  if (cydLastLocationValid) {
+    snprintf(loc, sizeof(loc), "%.*f, %.*f", decimals, cydLastLat, decimals, cydLastLng);
+  } else {
+    strlcpy(loc, "none captured", sizeof(loc));
+  }
+  cydDrawField(42, locY, 126, 1, loc, CYD_COLOR_TEXT, CYD_COLOR_BG);
 }
 
 static void cydEmitPairStatus() {
@@ -1496,15 +1584,18 @@ static void cydDrawUi(bool force = false) {
 
   if (!force && now - cydLastUiDraw < CYD_UI_REFRESH_MS) return;
   cydLastUiDraw = now;
-  char timeBuf[8];
   bool fullRedraw = force || cydLastDrawnScreen != cydScreen;
 
   if (fullRedraw) {
     tft.fillRect(0, 0, cydScreenW, cydScreenH, CYD_COLOR_BG);
     cydLastDrawnScreen = cydScreen;
   }
-  // No incremental clear: each panel/metric box fills its own background,
-  // so clearing the whole content area every second causes visible flicker.
+  // The refresh that runs once a second clears nothing. It used to fill
+  // every box and draw its text again: each value blinked, and a value wider
+  // than its box was painted across the next box before that one was painted
+  // over it. Frames and labels are now painted with the whole screen only,
+  // and each value is written over the old one in place (cydDrawField).
+  cydUiFull = fullRedraw;
   bool recentHit = cydLastDetectionMs && now - cydLastDetectionMs < 15000;
 
   // The big word on the SCAN screen.
@@ -1539,14 +1630,8 @@ static void cydDrawUi(bool force = false) {
       }
       if (cydScreenW >= 320) {
         // Landscape layout
-        cydDrawPanel(8, 44, 202, 54);
-        tft.setTextSize(1);
-        tft.setTextColor(CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
-        tft.drawString("RF STATUS", 18, 50);
-        tft.setTextSize(4);
-        tft.setTextColor(rfColor, CYD_COLOR_SURFACE);
-        tft.drawString(rfLabel, 18, 62);
-        cydDrawFlockFreeMark(226, 48, 78, 42);
+        cydDrawStatusPanel(8, 44, 202, 54, "RF STATUS", rfLabel, rfColor);
+        if (fullRedraw) cydDrawFlockFreeMark(226, 48, 78, 42);
 
         cydDrawMetricNumberBox(8, 110, 72, 44, "CH", currentChannel, CYD_COLOR_TEXT);
         cydDrawMetricNumberBox(88, 110, 104, 44, "HITS", fyDetCount, recentHit ? CYD_COLOR_BLUE : CYD_COLOR_TEXT);
@@ -1555,22 +1640,18 @@ static void cydDrawUi(bool force = false) {
         cydDrawMetricBox(80, 162, 116, 36, "BLE", bleVal, bleCol);
         cydDrawMetricBox(204, 162, 108, 36, "MODE", channelModeName(), CYD_COLOR_TEXT);
       } else {
-        // Portrait layout (240 wide)
-        cydDrawPanel(8, 44, cydScreenW - 16, 54);
-        tft.setTextSize(1);
-        tft.setTextColor(CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
-        tft.drawString("RF STATUS", 18, 50);
-        tft.setTextSize(4);
-        tft.setTextColor(rfColor, CYD_COLOR_SURFACE);
-        tft.drawString(rfLabel, 18, 62);
+        // Portrait layout (240 wide): two boxes to a row. With SD, BLE and
+        // MODE side by side the boxes were about 70 wide, and "BT+SCAN" and
+        // "FULL_HOP" need 84 and 96.
+        cydDrawStatusPanel(8, 44, cydScreenW - 16, 54, "RF STATUS", rfLabel, rfColor);
 
-        int pw = (cydScreenW - 24) / 2;  // ~108
+        int pw = (cydScreenW - 24) / 2;  // 108
         cydDrawMetricNumberBox(8, 110, pw, 44, "CH", currentChannel, CYD_COLOR_TEXT);
         cydDrawMetricNumberBox(8 + pw + 8, 110, pw, 44, "HITS", fyDetCount, recentHit ? CYD_COLOR_BLUE : CYD_COLOR_TEXT);
-        cydDrawMetricBox(8, 162, cydScreenW - 16, 36, "GPS", cydGpsFresh() ? "OK" : "WAIT", cydBoolColor(cydGpsFresh()));
-        cydDrawMetricBox(8, 206, 68, 36, "SD", cydSdReady ? "OK" : "MISS", cydSdReady ? CYD_COLOR_GREEN : CYD_COLOR_DANGER);
-        cydDrawMetricBox(84, 206, 68, 36, "BLE", bleVal, bleCol);
-        cydDrawMetricBox(160, 206, 72, 36, "MODE", channelModeName(), CYD_COLOR_TEXT);
+        cydDrawMetricBox(8, 162, pw, 36, "GPS", cydGpsFresh() ? "OK" : "WAIT", cydBoolColor(cydGpsFresh()));
+        cydDrawMetricBox(8 + pw + 8, 162, pw, 36, "SD", cydSdReady ? "OK" : "MISS", cydSdReady ? CYD_COLOR_GREEN : CYD_COLOR_DANGER);
+        cydDrawMetricBox(8, 206, pw, 36, "BLE", bleVal, bleCol);
+        cydDrawMetricBox(8 + pw + 8, 206, pw, 36, "MODE", channelModeName(), CYD_COLOR_TEXT);
       }
       cydDrawDashboardFooter(now);
       break;
@@ -1582,69 +1663,24 @@ static void cydDrawUi(bool force = false) {
         cydDrawMetricBox(8, 44, 304, 42, "PHONE GPS",
                          cydGpsFresh() ? "GPS OK" : "NO GPS",
                          cydBoolColor(cydGpsFresh()));
-
-        cydDrawPanel(8, 94, 146, 44);
-        tft.setTextSize(1);
-        tft.setTextColor(CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
-        tft.drawString("LAT", 16, 100);
-        tft.setTextSize(2);
-        tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_SURFACE);
-        tft.drawFloat(cydGps.lat, 5, 16, 114);
-
-        cydDrawPanel(166, 94, 146, 44);
-        tft.setTextSize(1);
-        tft.setTextColor(CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
-        tft.drawString("LON", 174, 100);
-        tft.setTextSize(2);
-        tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_SURFACE);
-        tft.drawFloat(cydGps.lng, 5, 174, 114);
-
-        cydDrawPanel(8, 150, 146, 44);
-        tft.setTextSize(1);
-        tft.setTextColor(CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
-        tft.drawString("ACCURACY", 16, 156);
-        tft.setTextSize(2);
-        tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_SURFACE);
-        tft.drawFloat(cydGps.accuracyM, 1, 16, 170);
-        tft.drawString("m", 82, 170);
-
+        cydDrawMetricFloatBox(8, 94, 146, 44, "LAT", cydGps.lat, 5, "", CYD_COLOR_TEXT);
+        cydDrawMetricFloatBox(166, 94, 146, 44, "LON", cydGps.lng, 5, "", CYD_COLOR_TEXT);
+        cydDrawMetricFloatBox(8, 150, 146, 44, "ACCURACY", cydGps.accuracyM, 1, " m", CYD_COLOR_TEXT);
         cydDrawMetricNumberBox(166, 150, 146, 44, "AGE SEC",
                                cydGps.hasFix ? (unsigned long)((now - cydGps.lastFixMs) / 1000) : 0,
                                cydGpsFresh() ? CYD_COLOR_GREEN : CYD_COLOR_AMBER);
       } else {
-        // Portrait layout (240 wide)
+        // Portrait layout (240 wide): LAT and LON get a row each. Side by
+        // side their boxes held eight characters, and "-122.6762" has nine.
         int pw = cydScreenW - 16;  // 224
+        int halfW = (pw - 8) / 2;  // 108
         cydDrawMetricBox(8, 44, pw, 42, "PHONE GPS",
                          cydGpsFresh() ? "GPS OK" : "NO GPS",
                          cydBoolColor(cydGpsFresh()));
-
-        int halfW = (pw - 8) / 2;  // ~108
-        cydDrawPanel(8, 94, halfW, 44);
-        tft.setTextSize(1);
-        tft.setTextColor(CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
-        tft.drawString("LAT", 16, 100);
-        tft.setTextSize(2);
-        tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_SURFACE);
-        tft.drawFloat(cydGps.lat, 4, 16, 114);
-
-        cydDrawPanel(8 + halfW + 8, 94, halfW, 44);
-        tft.setTextSize(1);
-        tft.setTextColor(CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
-        tft.drawString("LON", 16 + halfW + 8, 100);
-        tft.setTextSize(2);
-        tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_SURFACE);
-        tft.drawFloat(cydGps.lng, 4, 16 + halfW + 8, 114);
-
-        cydDrawPanel(8, 150, halfW, 44);
-        tft.setTextSize(1);
-        tft.setTextColor(CYD_COLOR_CYAN, CYD_COLOR_SURFACE);
-        tft.drawString("ACCURACY", 16, 156);
-        tft.setTextSize(2);
-        tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_SURFACE);
-        tft.drawFloat(cydGps.accuracyM, 1, 16, 170);
-        tft.drawString("m", 82, 170);
-
-        cydDrawMetricNumberBox(8 + halfW + 8, 150, halfW, 44, "AGE SEC",
+        cydDrawMetricFloatBox(8, 94, pw, 44, "LAT", cydGps.lat, 5, "", CYD_COLOR_TEXT);
+        cydDrawMetricFloatBox(8, 146, pw, 44, "LON", cydGps.lng, 5, "", CYD_COLOR_TEXT);
+        cydDrawMetricFloatBox(8, 198, halfW, 44, "ACCURACY", cydGps.accuracyM, 1, " m", CYD_COLOR_TEXT);
+        cydDrawMetricNumberBox(8 + halfW + 8, 198, halfW, 44, "AGE SEC",
                                cydGps.hasFix ? (unsigned long)((now - cydGps.lastFixMs) / 1000) : 0,
                                cydGpsFresh() ? CYD_COLOR_GREEN : CYD_COLOR_AMBER);
       }
@@ -1683,22 +1719,7 @@ static void cydDrawUi(bool force = false) {
         cydDrawMetricNumberBox(168, 152, 72, 40, "HITS", cydLastCount, CYD_COLOR_BLUE);
         cydDrawMetricBox(248, 152, 64, 40, "BT", cydBleClientConnected ? "OK" : "WAIT",
                          cydBoolColor(cydBleClientConnected));
-        tft.setTextSize(1);
-        tft.setTextColor(CYD_COLOR_MUTED, CYD_COLOR_BG);
-        cydFormatClock(timeBuf, sizeof(timeBuf), now);
-        tft.drawString("TIME", 8, 205);
-        tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_BG);
-        tft.drawString(timeBuf, 50, 205);
-        tft.setTextColor(CYD_COLOR_MUTED, CYD_COLOR_BG);
-        tft.drawString("LOC", 8, 222);
-        tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_BG);
-      if (cydLastLocationValid) {
-        tft.drawFloat(cydLastLat, 5, 42, 222);
-        tft.drawString(",", 104, 222);
-        tft.drawFloat(cydLastLng, 5, 116, 222);
-      } else {
-        tft.drawString("none captured", 42, 222);
-      }
+        cydDrawLastLines(205, 222, 5, now);
       } else {
         // Portrait layout (240 wide)
         int pw = cydScreenW - 16;  // 224
@@ -1712,22 +1733,7 @@ static void cydDrawUi(bool force = false) {
         cydDrawMetricNumberBox(8, 198, halfW, 40, "HITS", cydLastCount, CYD_COLOR_BLUE);
         cydDrawMetricBox(8 + halfW + 8, 198, halfW, 40, "BT", cydBleClientConnected ? "OK" : "WAIT",
                          cydBoolColor(cydBleClientConnected));
-        tft.setTextSize(1);
-        tft.setTextColor(CYD_COLOR_MUTED, CYD_COLOR_BG);
-        cydFormatClock(timeBuf, sizeof(timeBuf), now);
-        tft.drawString("TIME", 8, 252);
-        tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_BG);
-        tft.drawString(timeBuf, 50, 252);
-        tft.setTextColor(CYD_COLOR_MUTED, CYD_COLOR_BG);
-        tft.drawString("LOC", 8, 270);
-        tft.setTextColor(CYD_COLOR_TEXT, CYD_COLOR_BG);
-        if (cydLastLocationValid) {
-          tft.drawFloat(cydLastLat, 4, 42, 270);
-          tft.drawString(",", 90, 270);
-          tft.drawFloat(cydLastLng, 4, 100, 270);
-        } else {
-          tft.drawString("none captured", 42, 270);
-        }
+        cydDrawLastLines(252, 270, 4, now);
       }
       break;
 

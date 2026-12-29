@@ -2,6 +2,23 @@
 
 All notable changes to CYD-Flock-You firmware are documented here.
 
+## [v1.5.3] — 2026-12-29
+
+Display only. Detection, Bluetooth, the pairing protocol, the SD log and everything the board sends are as in v1.5.2; `pair_status` reports `"fw":"1.5.3"`.
+
+### Fixed
+- **Every value blinked once a second.** The refresh filled each box and drew its text again, so for a moment each box was empty. Frames, labels and the FF badge are now painted only together with the whole screen (screen change, rotation, end of an alert, phone connecting or leaving). The refresh writes each value over the old one in place and changes no pixel when nothing changed. It sends about a fifth of the screen to the panel instead of half to four fifths.
+- **Upright SCAN screen:** SD, BLE and MODE stood three to a row in boxes about 70 pixels wide; `BT+SCAN` needs 84 and `FULL_HOP` 96. Up to v1.5.1 `BT+SCAN` was painted across the MODE box, then painted over by it, once a second, and `FULL_HOP` ran off the screen; v1.5.2 drew both in the small font. GPS, SD, BLE and MODE now stand two to a row and every value is full size.
+- **Upright Phone GPS screen:** a longitude of nine characters (`-122.6762`, anywhere west of 100° W) ran through the frame of its box to the edge of the screen and left pixels there when a shorter one followed. LAT and LON have a row each and show five decimals, as in landscape.
+- **Phone GPS screen, both ways up:** the `m` after the accuracy stood at a fixed place. From 1000 m on the number was painted over it. Number and unit are now one text (`3.8 m`), and LAT, LON and ACCURACY line up with the box next to them.
+- **Last Detection screen:** the TIME and LOC lines stand on the bare background. A shorter text left the end of a longer one standing; the comma between the coordinates was painted at a fixed place.
+- Coordinates were rounded through a 32-bit float on their way to the screen (`-179.99998` for `-179.99999`).
+- A value that does not fit its box even in the small font is cut off at the end of the box. It was painted across the frame.
+
+### Notes
+- Checked on an emulated panel (the display code compiled for the desktop with the real TFT_eSPI library). Not yet run on a board.
+- Upright, `wildcard_probe_ie_sig` (21 characters, room for 17) is still shown in the small font, and so are a row count or failure count above 99,999,999.
+
 ## [v1.5.2] — 2026-12-27
 
 Bug-fix release after a full read-through of `main.cpp`. The pairing protocol is unchanged: BLE name, UUIDs, commands and every existing JSON field are as in v1.5.1; `pair_status` gains three fields. Checked against the FlockFree parser (v1.9.5 and the `cyd-test-build` branch).

@@ -208,6 +208,15 @@ Target OUI list: [`datasets/NitekryDPaul_wifi_ouis.md`](datasets/NitekryDPaul_wi
 | Boot button press (GPIO 0) | Rotate screen orientation |
 | Touchscreen tap (during FLOCK FOUND) | Dismiss the alert flash |
 
+### How the screens are drawn
+
+`cydDrawUi()` runs once a second and on every event that changes what is shown. Two rules keep the picture steady:
+
+- **Fixed parts with the whole screen only.** Frames, labels, the header and the FF badge are painted when `cydUiFull` is set, that is when the screen was cleared: screen change, rotation, end of an alert, phone connecting or leaving.
+- **Values in place.** Everything that can change goes through `cydDrawField()` (the metric boxes use it). It writes the text and fills the rest of the field with background in one pass, so the old value is gone and the field is never empty in between. Do not clear a box before writing into it: that is what made every value blink.
+
+A value has to fit its field in every state, both ways up. `cydDrawMetricBox()` falls back to the small font, and `cydDrawField()` cuts off what still does not fit.
+
 ### FLOCK FOUND Alert
 
 On detection, the display flashes a full-screen red **FLOCK FOUND** alert. Tap the touchscreen to dismiss.
@@ -248,10 +257,8 @@ millis,mac,oui,method,rssi,channel,frequency_mhz,lat,lon,accuracy_m,gps_age_ms,s
 
 ### Adding a New Display Screen
 
-1. Add the screen to the screen enum in `display.h`
-2. Implement the render function in `display.cpp`
-3. Add it to the screen cycle in the touch handler
-4. Update the `FYSCREEN,next` command to include it
+1. Add the screen to the `CydScreen` enum in `main.cpp`, before `SCREEN_COUNT`; touch and `FYSCREEN,next` cycle through all of them
+2. Add its `case` to `cydDrawUi()`, with a layout for landscape (320 wide) and one for portrait (240 wide), following the two rules under "How the screens are drawn"
 
 ### Adding a New BLE Command
 
