@@ -4,3 +4,6 @@
 .vscode/
 
 .DS_Store
+
+# output of test/display/run.sh
+test/display/build/

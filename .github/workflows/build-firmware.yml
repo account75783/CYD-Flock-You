@@ -1,7 +1,8 @@
 name: Build firmware
 
 # Builds the CYD firmware with PlatformIO on every push, so that there is a
-# flashable firmware.bin for each commit without a local toolchain.
+# flashable firmware.bin for each commit without a local toolchain, and runs
+# the display test (test/display) on the result.
 on:
   workflow_dispatch:
   push:
@@ -49,4 +50,18 @@ jobs:
         with:
           name: cyd-firmware
           path: dist/*
+          retention-days: 90
+
+      # Draws every screen on an emulated panel, with the TFT_eSPI that the
+      # build above downloaded, and fails if anything overlaps or flickers.
+      - name: Display test
+        run: test/display/run.sh
+
+      - name: Upload pictures of the screens
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cyd-screens
+          path: test/display/build/screens/*.png
+          if-no-files-found: ignore
           retention-days: 90

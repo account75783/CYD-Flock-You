@@ -15,8 +15,12 @@ Display only. Detection, Bluetooth, the pairing protocol, the SD log and everyth
 - Coordinates were rounded through a 32-bit float on their way to the screen (`-179.99998` for `-179.99999`).
 - A value that does not fit its box even in the small font is cut off at the end of the box. It was painted across the frame.
 
+### Added
+- `test/display`: the display code of `main.cpp`, unchanged, on an emulated ILI9341 with the real TFT_eSPI library. It draws every screen both ways up in eight states, changes the values, and walks through 6,000 random changes, screen switches, rotations and alerts. It reports text outside its box or the screen, texts on top of each other, anything left over from an earlier value and any pixel that changes without reason; it saves a PNG of every screen. On v1.5.2 it finds the faults above; on v1.5.3 nothing.
+- `.github/workflows/build-firmware.yml`: every push is built on GitHub (`pio run -e cyd`) and run through the display test. The firmware and the pictures of the screens are kept as artifacts.
+
 ### Notes
-- Checked on an emulated panel (the display code compiled for the desktop with the real TFT_eSPI library). Not yet run on a board.
+- Checked on the emulated panel and compiled with the ESP32 toolchain on GitHub. Not yet run on a board.
 - Upright, `wildcard_probe_ie_sig` (21 characters, room for 17) is still shown in the small font, and so are a row count or failure count above 99,999,999.
 
 ## [v1.5.2] — 2026-12-27
