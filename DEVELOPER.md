@@ -98,6 +98,10 @@ pio device monitor -e cyd
 | `firmware.elf` | `.pio/build/cyd/firmware.elf` | ELF with debug symbols |
 | `firmware.map` | `.pio/build/cyd/firmware.map` | Memory map |
 
+### Build on GitHub
+
+`.github/workflows/build-firmware.yml` builds every push with `pio run -e cyd` and runs the display test (below). Open the run under **Actions**; the artifact `cyd-firmware` holds the `firmware.bin` to flash at `0x10000`, the artifact `cyd-screens` a picture of every screen as that commit draws it.
+
 ### Flash with esptool (alternative)
 
 ```bash
@@ -228,6 +232,24 @@ Target OUI list: [`datasets/NitekryDPaul_wifi_ouis.md`](datasets/NitekryDPaul_wi
 | Boot button press (GPIO 0) | Rotate screen orientation |
 | Touchscreen tap (during FLOCK FOUND) | Dismiss the alert flash |
 
+### How the screens are drawn
+
+`cydDrawUi()` runs once a second and on every event that changes what is shown. Two rules keep the picture steady:
+
+- **Fixed parts with the whole screen only.** Frames, labels, the header and the FF badge are painted when `cydUiFull` is set, that is when the screen was cleared: screen change, rotation, end of an alert, phone connecting or leaving.
+- **Values in place.** Everything that can change goes through `cydDrawField()` (the metric boxes use it). It writes the text and fills the rest of the field with background in one pass, so the old value is gone and the field is never empty in between. Do not clear a box before writing into it: that is what made every value blink.
+
+A value has to fit its field in every state, both ways up. `cydDrawMetricBox()` falls back to the small font, and `cydDrawField()` cuts off what still does not fit.
+
+### Testing the display
+
+```bash
+pio pkg install -e cyd        # fetches TFT_eSPI, once
+test/display/run.sh
+```
+
+This compiles the display functions of `main.cpp` for the desktop, together with the real TFT_eSPI and an emulated ILI9341, draws every screen in many states and checks the result; see [`test/display/README.md`](test/display/README.md). The pictures land in `test/display/build/screens/`. Run it after every change to a screen.
+
 ### FLOCK FOUND Alert
 
 On detection, the display flashes a full-screen red **FLOCK FOUND** alert. Tap the touchscreen to dismiss.
@@ -268,10 +290,9 @@ millis,mac,oui,method,rssi,channel,frequency_mhz,lat,lon,accuracy_m,gps_age_ms,s
 
 ### Adding a New Display Screen
 
-1. Add the screen to the screen enum in `display.h`
-2. Implement the render function in `display.cpp`
-3. Add it to the screen cycle in the touch handler
-4. Update the `FYSCREEN,next` command to include it
+1. Add the screen to the `CydScreen` enum in `main.cpp`, before `SCREEN_COUNT`; touch and `FYSCREEN,next` cycle through all of them
+2. Add its `case` to `cydDrawUi()`, with a layout for landscape (320 wide) and one for portrait (240 wide), following the two rules under "How the screens are drawn"
+3. Add the screen to `SCREEN_NAMES` in `test/display/driver.cpp` and run `test/display/run.sh`
 
 ### Adding a New BLE Command
 

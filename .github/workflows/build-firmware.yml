@@ -1,0 +1,67 @@
+name: Build firmware
+
+# Builds the CYD firmware with PlatformIO on every push, so that there is a
+# flashable firmware.bin for each commit without a local toolchain, and runs
+# the display test (test/display) on the result.
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  cyd:
+    name: CYD (ESP32-2432S028R)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Install PlatformIO
+        run: pipx install platformio
+
+      - name: Build
+        run: pio run -e cyd
+
+      - name: Collect firmware
+        run: |
+          version="$(sed -nE 's/^#define +(FY|CYD)_FW_VERSION +"([^"]+)".*/\2/p' main.cpp | head -n 1)"
+          sha="$(git rev-parse --short HEAD)"
+          mkdir -p dist
+          # firmware.bin is the file the README tells you to flash at 0x10000
+          cp .pio/build/cyd/firmware.bin "dist/CYD-Flock-You-${version:-dev}-${sha}-firmware.bin"
+          # the rest is only needed for a board that has never been flashed
+          cp .pio/build/cyd/bootloader.bin dist/bootloader-0x1000.bin
+          cp .pio/build/cyd/partitions.bin dist/partitions-0x8000.bin
+          ls -l dist
+          {
+            echo "### CYD firmware ${version:-dev} (${sha})"
+            echo
+            echo "Flash \`CYD-Flock-You-${version:-dev}-${sha}-firmware.bin\` at \`0x10000\`, as in the README."
+            echo
+            echo '```'
+            ls -l dist
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v7
+        with:
+          name: cyd-firmware
+          path: dist/*
+          retention-days: 90
+
+      # Draws every screen on an emulated panel, with the TFT_eSPI that the
+      # build above downloaded, and fails if anything overlaps or flickers.
+      - name: Display test
+        run: test/display/run.sh
+
+      - name: Upload pictures of the screens
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cyd-screens
+          path: test/display/build/screens/*.png
+          if-no-files-found: ignore
+          retention-days: 90

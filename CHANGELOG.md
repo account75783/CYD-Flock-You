@@ -2,6 +2,10 @@
 
 All notable changes to CYD-Flock-You firmware are documented here.
 
+## [v1.6.1] — 2026-12-29
+
+v1.6.0 with the display fixes of v1.5.3, which are described under v1.5.3 below. Nothing else changes; `pair_status` reports `"fw":"1.6.1"`. The banner for other vendors' gear was already painted once and is left as it is; the display test covers it.
+
 ## [v1.6.0] — 2026-12-27
 
 Faster channel hop, the Flock identifiers published since v1.5.1, a separate class for Axon and Motorola Solutions equipment, and a first build for the ESP32-C5. The pairing protocol is unchanged for existing readers: BLE name, UUIDs, commands and every existing JSON field are as in v1.5.2. New: one event type (`gear`), two `detection_method` values, two `pair_status` fields. Checked against the FlockFree parser (v1.9.5 and the `cyd-test-build` branch): it ignores `gear` events and reads everything else as before.
@@ -32,6 +36,26 @@ Faster channel hop, the Flock identifiers published since v1.5.1, a separate cla
 - BLE gear that changes its address counts as a new device after each change.
 - The BLE signatures only see what a device puts in its advertisement; the board still never connects to anything.
 - Nothing here changes the BLE scan timing (15 s on, 16 s off) or who may connect to the board.
+## [v1.5.3] — 2026-12-29
+
+Display only. Detection, Bluetooth, the pairing protocol, the SD log and everything the board sends are as in v1.5.2; `pair_status` reports `"fw":"1.5.3"`.
+
+### Fixed
+- **Every value blinked once a second.** The refresh filled each box and drew its text again, so for a moment each box was empty. Frames, labels and the FF badge are now painted only together with the whole screen (screen change, rotation, end of an alert, phone connecting or leaving). The refresh writes each value over the old one in place and changes no pixel when nothing changed. It sends about a fifth of the screen to the panel instead of half to four fifths.
+- **Upright SCAN screen:** SD, BLE and MODE stood three to a row in boxes about 70 pixels wide; `BT+SCAN` needs 84 and `FULL_HOP` 96. Up to v1.5.1 `BT+SCAN` was painted across the MODE box, then painted over by it, once a second, and `FULL_HOP` ran off the screen; v1.5.2 drew both in the small font. GPS, SD, BLE and MODE now stand two to a row and every value is full size.
+- **Upright Phone GPS screen:** a longitude of nine characters (`-122.6762`, anywhere west of 100° W) ran through the frame of its box to the edge of the screen and left pixels there when a shorter one followed. LAT and LON have a row each and show five decimals, as in landscape.
+- **Phone GPS screen, both ways up:** the `m` after the accuracy stood at a fixed place. From 1000 m on the number was painted over it. Number and unit are now one text (`3.8 m`), and LAT, LON and ACCURACY line up with the box next to them.
+- **Last Detection screen:** the TIME and LOC lines stand on the bare background. A shorter text left the end of a longer one standing; the comma between the coordinates was painted at a fixed place.
+- Coordinates were rounded through a 32-bit float on their way to the screen (`-179.99998` for `-179.99999`).
+- A value that does not fit its box even in the small font is cut off at the end of the box. It was painted across the frame.
+
+### Added
+- `test/display`: the display code of `main.cpp`, unchanged, on an emulated ILI9341 with the real TFT_eSPI library. It draws every screen both ways up in eight states, changes the values, and walks through 6,000 random changes, screen switches, rotations and alerts. It reports text outside its box or the screen, texts on top of each other, anything left over from an earlier value and any pixel that changes without reason; it saves a PNG of every screen. On v1.5.2 it finds the faults above; on v1.5.3 nothing.
+- `.github/workflows/build-firmware.yml`: every push is built on GitHub (`pio run -e cyd`) and run through the display test. The firmware and the pictures of the screens are kept as artifacts.
+
+### Notes
+- Checked on the emulated panel and compiled with the ESP32 toolchain on GitHub. Not yet run on a board.
+- Upright, `wildcard_probe_ie_sig` (21 characters, room for 17) is still shown in the small font, and so are a row count or failure count above 99,999,999.
 
 ## [v1.5.2] — 2026-12-27
 
